@@ -99,6 +99,8 @@ export default function Cameras() {
   const [selectedIp, setSelectedIp] = useState("");
 
   const pollTimerRef = useRef(null);
+  const pollGenerationRef = useRef(0);
+  const mobileHealthRef = useRef(false);
 
   const getPairingBaseUrl = () => {
     // 1. If an ngrok tunnel is active, prioritize it so mobile devices can access over valid HTTPS anywhere!
@@ -148,6 +150,23 @@ export default function Cameras() {
 
   useEffect(() => {
     fetchData();
+    const cameraStatusTimer = setInterval(() => {
+      api("/cameras")
+        .then((latestCameras) => {
+          setCameras((current) => {
+            const unchanged =
+              current.length === latestCameras.length &&
+              current.every(
+                (camera, index) =>
+                  camera.id === latestCameras[index]?.id &&
+                  camera.status === latestCameras[index]?.status &&
+                  camera.stream_active === latestCameras[index]?.stream_active
+              );
+            return unchanged ? current : latestCameras;
+          });
+        })
+        .catch(() => {});
+    }, 5000);
     // Load local network parameters
     api("/network/info")
       .then((net) => {
@@ -161,7 +180,9 @@ export default function Cameras() {
       .catch(() => {});
 
     return () => {
+      clearInterval(cameraStatusTimer);
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      pollGenerationRef.current += 1;
     };
   }, []);
 
@@ -286,6 +307,9 @@ export default function Cameras() {
   // ── Dedicated Mobile Connection Workflow ──
   const openMobilePairingWorkflow = (existingCam = null) => {
     if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    pollTimerRef.current = null;
+    pollGenerationRef.current += 1;
+    mobileHealthRef.current = false;
     setMobileStreamConnected(false);
     setCopied(false);
 
@@ -362,18 +386,34 @@ export default function Cameras() {
 
   const startStreamHealthPolling = (cameraId) => {
     if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    const generation = ++pollGenerationRef.current;
+    let inFlight = false;
 
-    pollTimerRef.current = setInterval(async () => {
+    const poll = async () => {
+      if (inFlight || generation !== pollGenerationRef.current) return;
+      inFlight = true;
       try {
         const res = await api(`/streams/${cameraId}/connection-status`);
-        if ((res.stream_health && res.stream_health.active) || res.livekit_online) {
-          setMobileStreamConnected(true);
+        if (generation !== pollGenerationRef.current) return;
+        const connected = Boolean(res.stream_health?.active);
+        if (mobileHealthRef.current !== connected) {
+          mobileHealthRef.current = connected;
+          setMobileStreamConnected(connected);
           fetchData();
         }
-      } catch (err) {
-        // Continue polling until modal is closed
+      } catch {
+        if (generation === pollGenerationRef.current && mobileHealthRef.current) {
+          mobileHealthRef.current = false;
+          setMobileStreamConnected(false);
+          fetchData();
+        }
+      } finally {
+        inFlight = false;
       }
-    }, 2000);
+    };
+
+    poll();
+    pollTimerRef.current = setInterval(poll, 2000);
   };
 
   const handleConnectOldphone = async (e) => {
@@ -773,6 +813,8 @@ export default function Cameras() {
         isOpen={mobileModalOpen}
         onClose={() => {
           if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+          pollGenerationRef.current += 1;
           setMobileModalOpen(false);
         }}
         title="Connect Smartphone Camera"
@@ -1202,6 +1244,8 @@ export default function Cameras() {
               <button
                 onClick={() => {
                   if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+                  pollTimerRef.current = null;
+                  pollGenerationRef.current += 1;
                   setMobileModalOpen(false);
                   fetchData();
                 }}

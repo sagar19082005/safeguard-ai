@@ -149,7 +149,7 @@ export default function VideoAnalysis() {
       } catch (err) {
         clearInterval(pollTimerRef.current);
         setProcessing(false);
-        setError("Lost connection to analysis worker.");
+        setError(err.message || "Could not retrieve the video analysis status.");
       }
     }, 1500);
   };

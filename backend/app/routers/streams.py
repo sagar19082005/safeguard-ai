@@ -259,7 +259,7 @@ async def get_camera_connection_status(
         online_ids = await livekit_service.list_online_camera_ids(cam.organization_id)
         livekit_online = cam.id in online_ids
 
-    actual_status = "online" if health["active"] or livekit_online else "offline"
+    actual_status = "online" if health["active"] else "offline"
     if cam.status != actual_status:
         cam.status = actual_status
         db.commit()
@@ -450,20 +450,17 @@ async def mjpeg_stream_feed(
 
     async def frame_generator():
         last_yielded = None
-        idle_cycles = 0
         while True:
             if await request.is_disconnected():
                 break
             frame_bytes = stream_manager.get_camera_frame(camera_id)
-            if frame_bytes and (frame_bytes is not last_yielded or idle_cycles > 8):
+            stream_health = stream_manager.get_stream_health(camera_id)
+            if frame_bytes and stream_health["active"] and frame_bytes is not last_yielded:
                 last_yielded = frame_bytes
-                idle_cycles = 0
                 yield (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
                 )
-            else:
-                idle_cycles += 1
             await asyncio.sleep(0.08)
 
     return StreamingResponse(

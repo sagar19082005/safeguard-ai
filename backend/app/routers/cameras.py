@@ -463,6 +463,7 @@ def get_live_detections(
         "required_ppe": snapshot.get("required_ppe", []),
         "status": "online" if health["active"] else "offline",
         "stream_active": health["active"],
+        "stream_health": health,
         "model": snapshot.get("model") or "infra-intelligence/ppe-rfdetr-small",
         "inference_state": inference_state,
         "frame_width": snapshot.get("width"),

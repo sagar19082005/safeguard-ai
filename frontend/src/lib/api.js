@@ -18,7 +18,7 @@ export const token = {
 
 // ── Main API function ────────────────────────────────────────
 
-export async function api(path, { method = "GET", body, form } = {}) {
+export async function api(path, { method = "GET", body, form, signal } = {}) {
   const headers = {};
 
   if (token.get()) {
@@ -31,11 +31,22 @@ export async function api(path, { method = "GET", body, form } = {}) {
 
   const url = `${API_BASE}/api${path}`;
 
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: form ?? (body ? JSON.stringify(body) : undefined),
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers,
+      body: form ?? (body ? JSON.stringify(body) : undefined),
+      signal,
+    });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("The API request timed out or was cancelled before a response was received.");
+    }
+    throw new Error(
+      `Could not reach the API at ${API_BASE || window.location.origin}. The backend may be unavailable, the connection may have been interrupted, or CORS may have blocked the response.`
+    );
+  }
 
   // Handle expired sessions
   if (res.status === 401 && token.get()) {
@@ -44,17 +55,36 @@ export async function api(path, { method = "GET", body, form } = {}) {
     return;
   }
 
-  const data = await res.json().catch(() => ({}));
+  const contentType = (res.headers.get("content-type") || "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  const bodyText = await res.text();
+  let data = {};
+  if (bodyText.trim()) {
+    if (contentType !== "application/json" && !contentType.endsWith("+json")) {
+      throw new Error(
+        `The API returned HTTP ${res.status} with ${contentType || "no content type"} instead of JSON. Check VITE_API_URL and the requested API endpoint.`
+      );
+    }
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      throw new Error(`The API returned invalid JSON (HTTP ${res.status}). Please try again.`);
+    }
+  }
 
   if (!res.ok) {
     const detail = data.detail;
-    throw new Error(
+    const error = new Error(
       typeof detail === "string"
         ? detail
         : Array.isArray(detail)
           ? detail.map((e) => e.msg).join(". ")
-          : "Request failed."
+          : `API request failed (HTTP ${res.status}).`
     );
+    error.status = res.status;
+    throw error;
   }
 
   return data;

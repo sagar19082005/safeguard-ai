@@ -39,6 +39,7 @@ import PageHeader from "../components/PageHeader";
 import { StatusBadge } from "../components/Badge";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+const FRAME_FRESHNESS_THRESHOLD_SECONDS = 4;
 
 export default function LiveMonitoring() {
   const [cameras, setCameras] = useState([]);
@@ -49,9 +50,27 @@ export default function LiveMonitoring() {
     (cameras.length > 0 ? cameras[0] : null);
 
   const [livekitTracks, setLivekitTracks] = useState({});
+  const [livekitFrameTimestamps, setLivekitFrameTimestamps] = useState({});
+  const [mjpegFrameTimestamps, setMjpegFrameTimestamps] = useState({});
   const [livekitState, setLivekitState] = useState("idle");
   const livekitRoomRef = useRef(null);
+  const mjpegFrameTimestampsRef = useRef({});
+  const hasRecentMjpegFrameFor = (cameraId) => {
+    const timestamp = mjpegFrameTimestamps[cameraId];
+    return (
+      typeof timestamp === "number" &&
+      Date.now() - timestamp <= FRAME_FRESHNESS_THRESHOLD_SECONDS * 1000
+    );
+  };
+  const hasRecentLivekitFrameFor = (cameraId) => {
+    const timestamp = livekitFrameTimestamps[cameraId];
+    return (
+      typeof timestamp === "number" &&
+      Date.now() - timestamp <= FRAME_FRESHNESS_THRESHOLD_SECONDS * 1000
+    );
+  };
   const [feedData, setFeedData] = useState(null);
+  const [feedError, setFeedError] = useState("");
   const [isPaused, setIsPaused] = useState(false);
   const [threshold, setThreshold] = useState(65);
   const [loading, setLoading] = useState(true);
@@ -68,9 +87,16 @@ export default function LiveMonitoring() {
 
   // Local Laptop Webcam state
   const [webcamActive, setWebcamActive] = useState(false);
+  const [webcamConnected, setWebcamConnected] = useState(false);
   const [webcamDevices, setWebcamDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
   const [webcamError, setWebcamError] = useState("");
+  const hasRecentLivekitFrame = hasRecentLivekitFrameFor(selectedCamId);
+  const isFrameLive =
+    hasRecentLivekitFrame ||
+    !isFrameStale &&
+    feedData?.camera_id === selectedCamId &&
+    (selectedCam?.kind !== "webcam" || webcamConnected);
 
   const localVideoRef = useRef(null);
   const stageVideoRef = useRef(null);
@@ -81,12 +107,69 @@ export default function LiveMonitoring() {
   const animFrameRef = useRef(null);
   const feedDataRef = useRef(null);
   const webcamActiveRef = useRef(false);
+  const webcamLastAckRef = useRef(0);
+  const webcamUploadInFlightRef = useRef(false);
+  const webcamFrameAbortRef = useRef(null);
+  const webcamGenerationRef = useRef(0);
+  const livekitFrameTimestampsRef = useRef({});
   const showBoxesRef = useRef(true);
   const lastSignatureRef = useRef("");
   const audioAlertsRef = useRef(false);
 
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const cutoff = Date.now() - FRAME_FRESHNESS_THRESHOLD_SECONDS * 1000;
+      const expiredMjpegIds = Object.keys(mjpegFrameTimestampsRef.current).filter(
+        (cameraId) => mjpegFrameTimestampsRef.current[cameraId] <= cutoff
+      );
+      if (expiredMjpegIds.length) {
+        const next = { ...mjpegFrameTimestampsRef.current };
+        expiredMjpegIds.forEach((cameraId) => delete next[cameraId]);
+        mjpegFrameTimestampsRef.current = next;
+        setMjpegFrameTimestamps(next);
+      }
+
+      const expiredLivekitIds = Object.keys(livekitFrameTimestampsRef.current).filter(
+        (cameraId) => livekitFrameTimestampsRef.current[cameraId] <= cutoff
+      );
+      if (expiredLivekitIds.length) {
+        const next = { ...livekitFrameTimestampsRef.current };
+        expiredLivekitIds.forEach((cameraId) => delete next[cameraId]);
+        livekitFrameTimestampsRef.current = next;
+        setLivekitFrameTimestamps(next);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
   const [searchParams] = useSearchParams();
   const queryCamId = searchParams.get("camera_id");
+
+  const noteLiveKitFrame = (cameraId, timestamp) => {
+    const previousTimestamp = livekitFrameTimestampsRef.current[cameraId] || 0;
+    if (timestamp - previousTimestamp < 500) return;
+    livekitFrameTimestampsRef.current = {
+      ...livekitFrameTimestampsRef.current,
+      [cameraId]: timestamp,
+    };
+
+    setLivekitFrameTimestamps(livekitFrameTimestampsRef.current);
+    if (cameraId === selectedCamId) {
+      setLastFrameTimestamp(timestamp);
+      setIsFrameStale(false);
+    }
+  };
+
+  const noteMjpegFrame = (cameraId) => {
+    const timestamp = Date.now();
+    const previousTimestamp = mjpegFrameTimestampsRef.current[cameraId] || 0;
+    if (timestamp - previousTimestamp < 500) return;
+    mjpegFrameTimestampsRef.current = {
+      ...mjpegFrameTimestampsRef.current,
+      [cameraId]: timestamp,
+    };
+    setMjpegFrameTimestamps(mjpegFrameTimestampsRef.current);
+  };
 
   useEffect(() => {
     showBoxesRef.current = showBoundingBoxes;
@@ -186,6 +269,25 @@ export default function LiveMonitoring() {
     listMediaDevices();
 
     let cancelled = false;
+    const cameraStatusTimer = setInterval(() => {
+      api("/cameras")
+        .then((latestCameras) => {
+          if (cancelled) return;
+          setCameras((current) => {
+            const unchanged =
+              current.length === latestCameras.length &&
+              current.every(
+                (camera, index) =>
+                  camera.id === latestCameras[index]?.id &&
+                  camera.status === latestCameras[index]?.status &&
+                  camera.stream_active === latestCameras[index]?.stream_active
+              );
+            return unchanged ? current : latestCameras;
+          });
+        })
+        .catch(() => {});
+    }, 5000);
+
     (async () => {
       try {
         const { room } = await connectViewerRoom({
@@ -200,10 +302,6 @@ export default function LiveMonitoring() {
               else delete next[cameraId];
               return next;
             });
-            if (attached) {
-              setLastFrameTimestamp(Date.now());
-              setIsFrameStale(false);
-            }
           },
         });
         if (cancelled) {
@@ -218,6 +316,7 @@ export default function LiveMonitoring() {
 
     return () => {
       cancelled = true;
+      clearInterval(cameraStatusTimer);
       stopLocalWebcam();
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
       livekitRoomRef.current?.disconnect();
@@ -243,10 +342,11 @@ export default function LiveMonitoring() {
   // Start local laptop webcam
   const startLocalWebcam = async () => {
     setWebcamError("");
+    setWebcamConnected(false);
+    webcamLastAckRef.current = 0;
     try {
       if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((t) => t.stop());
-        localStreamRef.current = null;
+        stopLocalWebcam();
         await new Promise((r) => setTimeout(r, 150));
       }
 
@@ -263,6 +363,11 @@ export default function LiveMonitoring() {
       }
 
       localStreamRef.current = stream;
+      stream.getVideoTracks()[0]?.addEventListener("ended", () => {
+        if (localStreamRef.current !== stream) return;
+        setWebcamError("The webcam stopped. Restart it to resume monitoring.");
+        stopLocalWebcam();
+      }, { once: true });
 
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
@@ -317,6 +422,11 @@ export default function LiveMonitoring() {
 
   // Stop local webcam
   const stopLocalWebcam = () => {
+    webcamGenerationRef.current += 1;
+    webcamFrameAbortRef.current?.abort();
+    webcamFrameAbortRef.current = null;
+    webcamUploadInFlightRef.current = false;
+    webcamLastAckRef.current = 0;
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
@@ -326,6 +436,8 @@ export default function LiveMonitoring() {
     }
     webcamActiveRef.current = false;
     setWebcamActive(false);
+    setWebcamConnected(false);
+    setIsFrameStale(true);
     const webcamCamera =
       cameras.find((cam) => cam.id === selectedCamId && cam.kind === "webcam") ||
       cameras.find((cam) => cam.kind === "webcam");
@@ -411,50 +523,80 @@ export default function LiveMonitoring() {
     setStreamUrlKey(Date.now());
     setIsFrameStale(true);
     setLastFrameTimestamp(null);
+    setFeedData(null);
+    feedDataRef.current = null;
+    setFeedError("");
+    lastSignatureRef.current = "";
   }, [selectedCamId]);
 
-  // Frame staleness watchdog (clears NO FRAME if frame arrived <= 2 seconds ago)
+  // Frame staleness watchdog uses the last real backend acknowledgement, not local camera state.
   useEffect(() => {
     const watchdog = setInterval(() => {
       if (webcamActive && selectedCam?.kind === "webcam") {
-        setIsFrameStale(false);
+        const lastAckAt = webcamLastAckRef.current;
+        const fresh = lastAckAt > 0 && Date.now() - lastAckAt <= 6000;
+        setWebcamConnected(fresh);
+        setIsFrameStale(!fresh);
+        return;
+      }
+      const lastLiveKitFrameAt = livekitFrameTimestampsRef.current[selectedCamId] || 0;
+      if (lastLiveKitFrameAt) {
+        setIsFrameStale(Date.now() - lastLiveKitFrameAt > FRAME_FRESHNESS_THRESHOLD_SECONDS * 1000);
         return;
       }
       if (!lastFrameTimestamp) {
         setIsFrameStale(true);
       } else {
         const elapsed = (Date.now() - lastFrameTimestamp) / 1000;
-        setIsFrameStale(elapsed > 2.0);
+        setIsFrameStale(elapsed > FRAME_FRESHNESS_THRESHOLD_SECONDS);
       }
     }, 500);
     return () => clearInterval(watchdog);
-  }, [lastFrameTimestamp, webcamActive, selectedCam?.kind]);
+  }, [lastFrameTimestamp, webcamActive, selectedCam?.kind, selectedCamId]);
 
   // Poll live detections when stream is active
   useEffect(() => {
     if (!selectedCamId || isPaused) return;
     lastSignatureRef.current = "";
+    let cancelled = false;
+    let inFlight = false;
 
-    const fetchFeed = () => {
-      api(`/cameras/${selectedCamId}/live-detections`)
-        .then((data) => {
-          feedDataRef.current = data;
-          setFeedData(data);
+    const fetchFeed = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const data = await api(`/cameras/${selectedCamId}/live-detections`);
+        if (cancelled) return;
+        setFeedError("");
 
-          // Update watchdog timestamp when stream is active
-          if (data.stream_active) {
-            setLastFrameTimestamp(Date.now());
-            setIsFrameStale(false);
-          }
+        const frameAge = data.stream_health?.seconds_since_last_frame;
+        const hasFreshFrame =
+          data.stream_active &&
+          typeof frameAge === "number" &&
+          Number.isFinite(frameAge) &&
+          frameAge <= FRAME_FRESHNESS_THRESHOLD_SECONDS;
+        if (data.stream_active && typeof frameAge === "number" && Number.isFinite(frameAge)) {
+          setLastFrameTimestamp(Date.now() - frameAge * 1000);
+          setIsFrameStale(frameAge > FRAME_FRESHNESS_THRESHOLD_SECONDS);
+        } else if (!data.stream_active) {
+          setIsFrameStale(true);
+        }
 
-          const signature = (data.detections || [])
+        const currentData = hasFreshFrame
+          ? data
+          : { ...data, detections: [], people_count: 0, non_compliant_count: 0 };
+        feedDataRef.current = currentData;
+        setFeedData(currentData);
+        if (!hasFreshFrame) return;
+
+        const signature = (currentData.detections || [])
             .map((d) => `${d.tracking_id}:${d.status}:${d.missing_item || ""}`)
             .join("|");
           if (!signature || signature === lastSignatureRef.current) return;
           lastSignatureRef.current = signature;
 
-          const locationLabel = data.zone_name || selectedCam?.location_name || "Unassigned Zone";
-          const newEvents = data.detections.map((d) => {
+          const locationLabel = currentData.zone_name || selectedCam?.location_name || "Unassigned Zone";
+          const newEvents = currentData.detections.map((d) => {
             const isViolation = d.status === "non_compliant";
             const isCompliant = d.status === "compliant";
             return {
@@ -472,7 +614,7 @@ export default function LiveMonitoring() {
               location: `${locationLabel} • ${selectedCam?.name || "Camera"}`,
               severity: isViolation ? "Violation Detected" : isCompliant ? "Compliant" : "Uncertain",
               rule: isViolation
-                ? `Zone Policy (${locationLabel}): ${(data.required_ppe_names || []).join(", ") || "Required PPE"}`
+                ? `Zone Policy (${locationLabel}): ${(currentData.required_ppe_names || []).join(", ") || "Required PPE"}`
                 : "Zone Safety Check",
               action: isViolation
                 ? `Require ${d.missing_item || "required PPE"} in ${locationLabel}.`
@@ -480,16 +622,27 @@ export default function LiveMonitoring() {
             };
           });
           setEventLog((prev) => [...newEvents, ...prev].slice(0, 30));
-          if (audioAlertsRef.current && data.detections.some((d) => d.status === "non_compliant")) {
+          if (audioAlertsRef.current && currentData.detections.some((d) => d.status === "non_compliant")) {
             playViolationTone();
           }
-        })
-        .catch(() => {});
+      } catch (err) {
+        if (cancelled) return;
+        setFeedError(err.message || "Could not retrieve live camera data.");
+        setFeedData(null);
+        feedDataRef.current = null;
+        setLastFrameTimestamp(null);
+        setIsFrameStale(true);
+      } finally {
+        inFlight = false;
+      }
     };
 
     fetchFeed();
     const interval = setInterval(fetchFeed, 1800);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [selectedCamId, selectedCam, isPaused]);
 
   useEffect(() => {
@@ -497,30 +650,51 @@ export default function LiveMonitoring() {
     let stopped = false;
 
     const sendFrame = async () => {
+      if (webcamUploadInFlightRef.current) return;
       const video = localVideoRef.current;
+      const sourceStream = localStreamRef.current;
+      const generation = webcamGenerationRef.current;
       const webcamCamera = cameras.find((cam) => cam.id === selectedCamId && cam.kind === "webcam")
         || cameras.find((cam) => cam.kind === "webcam");
-      if (!video || video.videoWidth === 0 || !webcamCamera || stopped) return;
+      if (!video || !sourceStream || video.videoWidth === 0 || !webcamCamera || stopped) return;
 
-      const scale = Math.min(1, 960 / video.videoWidth);
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.72));
-      if (!blob || stopped) return;
-      const dataUrl = await new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.readAsDataURL(blob);
-      });
+      webcamUploadInFlightRef.current = true;
+      const controller = new AbortController();
+      webcamFrameAbortRef.current = controller;
+      const timeout = setTimeout(() => controller.abort(), 8000);
       try {
+        const scale = Math.min(1, 960 / video.videoWidth);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.72));
+        if (!blob || stopped || generation !== webcamGenerationRef.current || localStreamRef.current !== sourceStream) return;
+        const dataUrl = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.readAsDataURL(blob);
+        });
+        if (stopped || generation !== webcamGenerationRef.current || localStreamRef.current !== sourceStream) return;
         await api(`/streams/${webcamCamera.id}/frame`, {
           method: "POST",
           body: { image_base64: dataUrl },
+          signal: controller.signal,
         });
-      } catch {
-        // The next interval retries. A single dropped frame is not a failed stream.
+        if (stopped || generation !== webcamGenerationRef.current || localStreamRef.current !== sourceStream) return;
+        webcamLastAckRef.current = Date.now();
+        setWebcamConnected(true);
+        setWebcamError("");
+      } catch (err) {
+        if (stopped || generation !== webcamGenerationRef.current || localStreamRef.current !== sourceStream) return;
+        setWebcamConnected(false);
+        setWebcamError(err.message || "Webcam frame upload failed. Retrying.");
+      } finally {
+        clearTimeout(timeout);
+        if (generation === webcamGenerationRef.current) {
+          if (webcamFrameAbortRef.current === controller) webcamFrameAbortRef.current = null;
+          webcamUploadInFlightRef.current = false;
+        }
       }
     };
 
@@ -718,7 +892,9 @@ export default function LiveMonitoring() {
                   >
                     <span
                       className={`h-2 w-2 rounded-full ${
-                        cam.status === "online" ? "bg-success animate-pulse" : "bg-muted"
+                        hasRecentMjpegFrameFor(cam.id) || hasRecentLivekitFrameFor(cam.id)
+                          ? "bg-success animate-pulse"
+                          : "bg-muted"
                       }`}
                     />
                     {cam.name}
@@ -738,9 +914,13 @@ export default function LiveMonitoring() {
             {/* Dedicated Top Camera Header Bar (Relocated HUD - completely isolated from video canvas) */}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface p-3 text-xs shadow-sm">
               <div className="flex items-center gap-2.5">
-                <span className="flex items-center gap-1.5 rounded-md bg-danger/10 border border-danger/30 px-2.5 py-1 text-xs font-bold uppercase tracking-wider text-danger">
-                  <span className="h-2 w-2 rounded-full bg-danger animate-ping" />
-                  LIVE
+                <span className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-bold uppercase tracking-wider ${
+                  isFrameLive
+                    ? "bg-success/10 border-success/30 text-success"
+                    : "bg-warning/10 border-warning/30 text-warning"
+                }`}>
+                  <span className={`h-2 w-2 rounded-full ${isFrameLive ? "bg-success animate-ping" : "bg-warning"}`} />
+                  {isFrameLive ? "LIVE" : "OFFLINE"}
                 </span>
                 <span className="font-semibold text-main text-sm">{selectedCam?.name}</span>
                 <span className="rounded bg-surface-elevated border border-line px-2 py-0.5 text-[11px] text-muted">
@@ -751,14 +931,14 @@ export default function LiveMonitoring() {
               <div className="flex items-center gap-2">
                 <span
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold uppercase tracking-wider border ${
-                    !isFrameStale
+                    isFrameLive
                       ? "border-success/30 bg-success/10 text-success"
                       : feedData?.inference_state === "running"
                       ? "border-accent/30 bg-accent/10 text-accent animate-pulse"
                       : "border-warning/30 bg-warning/10 text-warning"
                   }`}
                 >
-                  {!isFrameStale ? "FRAME LIVE" : feedData?.inference_state === "running" ? "DETECTING" : "NO FRAME"}
+                  {isFrameLive ? "FRAME LIVE" : "NO FRAME"}
                 </span>
                 <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1 text-[11px] text-muted font-mono">
                   Sens: {threshold}%
@@ -842,6 +1022,7 @@ export default function LiveMonitoring() {
                 ) : selectedCam && livekitTracks[selectedCam.id] ? (
                   <LiveKitVideoTile
                     track={livekitTracks[selectedCam.id]}
+                    onFrame={(timestamp) => noteLiveKitFrame(selectedCam.id, timestamp)}
                     className="h-full w-full object-contain bg-black"
                   />
                 ) : selectedCam && (selectedCam?.kind === "mobile" || selectedCam?.kind === "ip") ? (
@@ -854,9 +1035,11 @@ export default function LiveMonitoring() {
                     onLoad={() => {
                       setLastFrameTimestamp(Date.now());
                       setIsFrameStale(false);
+                      setFeedError("");
                     }}
                     onError={() => {
                       setIsFrameStale(true);
+                      setFeedError("The camera preview could not be loaded. Waiting for a fresh camera frame.");
                     }}
                   />
                 ) : null}
@@ -934,12 +1117,12 @@ export default function LiveMonitoring() {
                   })()}
 
                 {/* Stale / Offline Notification Backdrop */}
-                {selectedCam?.status === "offline" && isFrameStale && (
+                {!isFrameLive && (
                   <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/75 p-6 text-center text-white/80 backdrop-blur-sm">
                     <Camera className="mx-auto h-12 w-12 text-white/30" />
                     <p className="mt-2 text-base font-semibold">Camera Feed is Offline</p>
                     <p className="text-xs text-white/50 max-w-sm mt-1">
-                      Check your mobile device or RTSP gateway. Once transmission begins, the live feed appears instantly.
+                      {feedError || "No recent frames are reaching the dashboard. Check the camera connection and retry."}
                     </p>
                   </div>
                 )}
@@ -1026,7 +1209,7 @@ export default function LiveMonitoring() {
                   )}
                 </div>
               </div>
-              <StatusBadge status={!isFrameStale ? "online" : selectedCam?.status} />
+              <StatusBadge status={isFrameLive ? "online" : "offline"} />
             </div>
           </div>
 
@@ -1175,7 +1358,9 @@ export default function LiveMonitoring() {
                 <span className="text-xs font-medium truncate">{cam.name}</span>
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    cam.status === "online" ? "bg-success animate-pulse" : "bg-muted"
+                    hasRecentMjpegFrameFor(cam.id) || hasRecentLivekitFrameFor(cam.id)
+                      ? "bg-success animate-pulse"
+                      : "bg-muted"
                   }`}
                 />
               </div>
@@ -1185,6 +1370,7 @@ export default function LiveMonitoring() {
                 {livekitTracks[cam.id] ? (
                   <LiveKitVideoTile
                     track={livekitTracks[cam.id]}
+                    onFrame={(timestamp) => noteLiveKitFrame(cam.id, timestamp)}
                     className="absolute inset-0 h-full w-full object-contain"
                   />
                 ) : (cam.kind === "mobile" || cam.kind === "ip" || cam.kind === "webcam") ? (
@@ -1193,16 +1379,21 @@ export default function LiveMonitoring() {
                     alt=""
                     className="absolute inset-0 h-full w-full object-contain"
                     referrerPolicy="no-referrer"
+                    onLoad={() => noteMjpegFrame(cam.id)}
                   />
                 ) : null}
                 <div className="absolute inset-0 bg-gradient-to-tr from-slate-900 to-zinc-900 flex items-center justify-center -z-10">
                   <Video className="h-10 w-10 text-white/10" />
                 </div>
 
-                {cam.status === "online" || livekitTracks[cam.id] ? (
+                {hasRecentMjpegFrameFor(cam.id) || hasRecentLivekitFrameFor(cam.id) ? (
                   <div className="relative z-10 text-center text-white/60">
                     <span className="rounded bg-black/60 px-2 py-0.5 text-[11px] font-semibold text-ok backdrop-blur-md">
-                      {livekitTracks[cam.id] ? "LIVEKIT LIVE" : "MONITORING ACTIVE"}
+                      {livekitTracks[cam.id]
+                        ? hasRecentLivekitFrameFor(cam.id)
+                          ? "LIVEKIT LIVE"
+                          : "CONNECTING"
+                        : "MONITORING ACTIVE"}
                     </span>
                   </div>
                 ) : (
