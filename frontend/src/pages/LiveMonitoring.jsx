@@ -38,6 +38,8 @@ import LiveKitVideoTile from "../components/LiveKitVideoTile";
 import PageHeader from "../components/PageHeader";
 import { StatusBadge } from "../components/Badge";
 
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+
 export default function LiveMonitoring() {
   const [cameras, setCameras] = useState([]);
   const [selectedCamId, setSelectedCamId] = useState(null);
@@ -60,6 +62,7 @@ export default function LiveMonitoring() {
   const [lastFrameTimestamp, setLastFrameTimestamp] = useState(null);
   const [isFrameStale, setIsFrameStale] = useState(true);
   const [streamUrlKey, setStreamUrlKey] = useState(Date.now());
+  const [streamUrls, setStreamUrls] = useState({});
   const [viewportDims, setViewportDims] = useState({ width: 0, height: 0 });
   const [oldphoneDevices, setOldphoneDevices] = useState([]);
 
@@ -137,6 +140,38 @@ export default function LiveMonitoring() {
       })
       .catch(() => setLoading(false));
   };
+
+  useEffect(() => {
+    let disposed = false;
+    const refreshStreamUrls = async () => {
+      const entries = await Promise.all(
+        cameras
+          .filter((camera) => ["mobile", "ip", "webcam"].includes(camera.kind))
+          .map(async (camera) => {
+            try {
+              const { token: streamToken } = await api(
+                `/streams/${camera.id}/view-token`,
+                { method: "POST" }
+              );
+              return [
+                camera.id,
+                `${API_BASE}/api/streams/${camera.id}/mjpeg?token=${encodeURIComponent(streamToken)}`,
+              ];
+            } catch {
+              return null;
+            }
+          })
+      );
+      if (!disposed) setStreamUrls(Object.fromEntries(entries.filter(Boolean)));
+    };
+
+    refreshStreamUrls();
+    const refreshTimer = setInterval(refreshStreamUrls, 9 * 60 * 1000);
+    return () => {
+      disposed = true;
+      clearInterval(refreshTimer);
+    };
+  }, [cameras]);
 
   useRealtimeEvents(["camera.status", "zone.updated"], fetchCameras);
 
@@ -812,9 +847,10 @@ export default function LiveMonitoring() {
                 ) : selectedCam && (selectedCam?.kind === "mobile" || selectedCam?.kind === "ip") ? (
                   <img
                     key={`${selectedCam.id}-${streamUrlKey}`}
-                    src={`/api/streams/${selectedCam.id}/mjpeg?t=${streamUrlKey}`}
+                    src={streamUrls[selectedCam.id]}
                     alt={selectedCam.name}
                     className="h-full w-full object-contain"
+                    referrerPolicy="no-referrer"
                     onLoad={() => {
                       setLastFrameTimestamp(Date.now());
                       setIsFrameStale(false);
@@ -1153,9 +1189,10 @@ export default function LiveMonitoring() {
                   />
                 ) : (cam.kind === "mobile" || cam.kind === "ip" || cam.kind === "webcam") ? (
                   <img
-                    src={`/api/streams/${cam.id}/mjpeg`}
+                    src={streamUrls[cam.id]}
                     alt=""
                     className="absolute inset-0 h-full w-full object-contain"
+                    referrerPolicy="no-referrer"
                   />
                 ) : null}
                 <div className="absolute inset-0 bg-gradient-to-tr from-slate-900 to-zinc-900 flex items-center justify-center -z-10">

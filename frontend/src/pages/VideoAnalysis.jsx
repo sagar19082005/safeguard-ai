@@ -120,10 +120,6 @@ export default function VideoAnalysis() {
       });
 
       setTaskId(res.task_id);
-      if (res.video_url) {
-        // Set server video url if local object url wasn't set
-        if (!videoSrc) setVideoSrc(res.video_url);
-      }
 
       // Start polling status
       pollTaskStatus(res.task_id);
@@ -145,7 +141,6 @@ export default function VideoAnalysis() {
           clearInterval(pollTimerRef.current);
           setProcessing(false);
           setReport(task.result);
-          if (task.video_url) setVideoSrc(task.video_url);
         } else if (task.status === "failed") {
           clearInterval(pollTimerRef.current);
           setProcessing(false);

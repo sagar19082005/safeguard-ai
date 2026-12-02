@@ -30,15 +30,53 @@ def _mask_stream_url(url: str | None) -> str:
         return f"Android OldPhone ({url.removeprefix('oldphone://')})"
     try:
         parsed = urllib.parse.urlparse(url)
-        if parsed.password:
-            user_part = parsed.username or ""
-            netloc = f"{user_part}:***@{parsed.hostname}"
+        netloc = parsed.netloc
+        if parsed.username is not None or parsed.password is not None:
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"***:***@{host}"
             if parsed.port:
                 netloc += f":{parsed.port}"
-            return urllib.parse.urlunparse(parsed._replace(netloc=netloc))
-    except Exception:
-        pass
-    return url
+
+        sensitive_query_keys = {
+            "auth",
+            "authorization",
+            "api_key",
+            "apikey",
+            "client_secret",
+            "credential",
+            "key",
+            "password",
+            "pass",
+            "passwd",
+            "pwd",
+            "refresh_token",
+            "secret",
+            "token",
+            "access_token",
+            "auth_token",
+            "username",
+            "user",
+        }
+        query = urllib.parse.urlencode(
+            [
+                (
+                    key,
+                    "***"
+                    if key.lower().replace("-", "_") in sensitive_query_keys
+                    else value,
+                )
+                for key, value in urllib.parse.parse_qsl(
+                    parsed.query,
+                    keep_blank_values=True,
+                )
+            ],
+            safe="*",
+        )
+        return urllib.parse.urlunparse(parsed._replace(netloc=netloc, query=query))
+    except (TypeError, ValueError):
+        return "Configured camera stream"
 
 
 def _connection_source(cam: Camera) -> str:
@@ -74,9 +112,10 @@ def _to_camera_response(
     site_name: str | None = None,
 ) -> CameraResponse:
     health = stream_manager.get_stream_health(cam.id)
-    rtsp_running = is_rtsp_worker_running(cam.id)
-    stream_active = bool(health["active"] or rtsp_running)
-    effective_status = "online" if stream_active else cam.status
+    stream_active = health["active"]
+    effective_status = "online" if stream_active else (
+        "offline" if cam.status == "online" else cam.status
+    )
     return CameraResponse(
         id=cam.id,
         organization_id=cam.organization_id,
@@ -273,8 +312,8 @@ def connect_camera(
         start_rtsp_worker(cam.id, cam.stream_secret_enc)
         cam.status = "online"
     else:
-        # Webcam / mobile streams become actively live when frames arrive from browser/phone
-        cam.status = "online"
+        # A requested connection is not online until a real frame arrives.
+        cam.status = "online" if stream_manager.get_stream_health(cam.id)["active"] else "offline"
 
     db.commit()
     db.refresh(cam)
@@ -422,7 +461,7 @@ def get_live_detections(
         "zone_name": loc.name if loc else None,
         "required_ppe_names": required_names,
         "required_ppe": snapshot.get("required_ppe", []),
-        "status": "online" if health["active"] else cam.status,
+        "status": "online" if health["active"] else "offline",
         "stream_active": health["active"],
         "model": snapshot.get("model") or "infra-intelligence/ppe-rfdetr-small",
         "inference_state": inference_state,
@@ -444,5 +483,5 @@ def get_live_detections(
         ),
         "analyzed_at": snapshot.get("analyzed_at"),
         "error": snapshot.get("error"),
-        "detections": snapshot.get("detections", []) if (cam.status != "offline" or health["active"]) else [],
+        "detections": snapshot.get("detections", []) if health["active"] else [],
     }

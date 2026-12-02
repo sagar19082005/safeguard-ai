@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 from typing import Union
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -98,6 +98,15 @@ class Settings(BaseSettings):
         if "*" in origins:
             raise ValueError("CORS_ORIGINS must list explicit trusted origins; wildcard is not allowed.")
         return origins
+
+    @model_validator(mode="after")
+    def validate_production_storage(self):
+        if self.app_env.strip().lower() in {"production", "prod"}:
+            if self.database_url.startswith("sqlite"):
+                raise ValueError("Production deployments require a persistent PostgreSQL DATABASE_URL.")
+            if not os.environ.get("UPLOADS_DIR"):
+                raise ValueError("Production deployments require UPLOADS_DIR on persistent storage.")
+        return self
 
     @property
     def email_delivery_configured(self) -> bool:

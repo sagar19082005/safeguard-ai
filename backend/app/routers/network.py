@@ -7,10 +7,13 @@ from pathlib import Path
 import socket
 from ipaddress import ip_address
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from ..services.ssl_generator import generate_ssl_certificates
+from ..models import User
+from ..config import settings
+from ..security import current_user, require_roles
 
 import httpx
 
@@ -94,11 +97,11 @@ def get_lan_ips() -> list[str]:
 
 
 @router.get("/info")
-def get_network_info(request: Request):
+def get_network_info(request: Request, user: User = Depends(current_user)):
     """Retrieve local network addresses and connection parameters for mobile camera streaming."""
     detected = get_lan_ips()
     host_header = request.headers.get("host", "")
-    is_render = "onrender.com" in host_header
+    is_render = settings.app_env.strip().lower() in {"production", "prod"}
     ca_crt_path = Path(__file__).resolve().parent.parent.parent / "certs" / "ca.crt"
     ngrok_url = get_ngrok_public_url()
 
@@ -120,6 +123,8 @@ def get_network_info(request: Request):
 @router.get("/download-ca-cert")
 def download_root_ca_certificate():
     """Download the local Root CA certificate (ca.crt) to install/trust on Android or iOS devices."""
+    if settings.app_env.strip().lower() in {"production", "prod"}:
+        raise HTTPException(status_code=404, detail="Local CA certificates are not used in production.")
     ca_crt_path = Path(__file__).resolve().parent.parent.parent / "certs" / "ca.crt"
     if not ca_crt_path.exists():
         # Automatically generate it if missing
@@ -138,7 +143,9 @@ def download_root_ca_certificate():
 
 
 @router.post("/generate-certs")
-def regenerate_ssl_certs():
+def regenerate_ssl_certs(user: User = Depends(require_roles("admin"))):
     """Trigger generation/regeneration of local Root CA and server certificates with current LAN IP SANs."""
+    if settings.app_env.strip().lower() in {"production", "prod"}:
+        raise HTTPException(status_code=404, detail="Local certificates are not used in production.")
     res = generate_ssl_certificates()
     return {"ok": True, "details": res}

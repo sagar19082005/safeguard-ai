@@ -1,6 +1,8 @@
 """Violations and infractions management router."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
+from pathlib import Path
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -8,8 +10,50 @@ from ..db import get_db
 from ..models import Camera, Location, PPEType, User, Violation
 from ..schemas.violations import ViolationResponse, ViolationReviewUpdate
 from ..security import current_user, require_roles
+from ..config import settings
 
 router = APIRouter(prefix="/api/violations", tags=["Violations"])
+
+
+@router.get("/evidence/{filename}")
+def get_violation_evidence(
+    filename: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Serve violation evidence only to members of the owning organization."""
+    if (
+        "/" in filename
+        or "\\" in filename
+        or not filename.startswith("live_")
+        or not filename.endswith(".jpg")
+    ):
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+
+    evidence_path = f"/static/uploads/evidence/{filename}"
+    owned_violation = db.scalar(
+        select(Violation.id).where(
+            Violation.organization_id == user.organization_id,
+            Violation.evidence_path == evidence_path,
+        )
+    )
+    if not owned_violation:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+
+    directory = (settings.uploads_dir / "evidence").resolve()
+    file_path = (directory / filename).resolve()
+    if file_path.parent != directory or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+
+    return FileResponse(
+        file_path,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 @router.get("", response_model=list[ViolationResponse])

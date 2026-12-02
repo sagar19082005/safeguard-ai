@@ -1,12 +1,13 @@
 """Image and Video AI Safety Analysis Router."""
 
 from concurrent.futures import ThreadPoolExecutor
+import cv2
+import logging
 import os
 import threading
 import time
 import uuid
 from io import BytesIO
-from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from PIL import Image
 from sqlalchemy import select
@@ -19,14 +20,16 @@ from ..security import current_user
 from ..services.ai_detector import SUPPORTED_PPE_CODES, ai_engine
 
 router = APIRouter(prefix="/api/analysis", tags=["Safety Analysis"])
+logger = logging.getLogger(__name__)
 
-UPLOAD_IMAGE_DIR = settings.uploads_dir / "images"
 UPLOAD_VIDEO_DIR = settings.uploads_dir / "videos"
-UPLOAD_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_IMAGE_PIXELS = 25_000_000
 MAX_VIDEO_BYTES = 150 * 1024 * 1024  # 150 MB
+MAX_PENDING_VIDEO_TASKS = 4
+MAX_RETAINED_VIDEO_TASKS = 200
 
 IMAGE_FORMAT_EXTENSIONS = {
     "BMP": ".bmp",
@@ -58,9 +61,16 @@ def prune_video_tasks() -> int:
         for tid in stale_ids:
             del video_tasks[tid]
             removed += 1
-        while len(video_tasks) > 200:
-            oldest = min(video_tasks, key=lambda tid: video_tasks[tid].get("created_at", now))
-            del video_tasks[oldest]
+        finished_ids = sorted(
+            (
+                tid
+                for tid, task in video_tasks.items()
+                if task.get("status") in ("completed", "failed")
+            ),
+            key=lambda tid: video_tasks[tid].get("created_at", now),
+        )
+        while len(video_tasks) > MAX_RETAINED_VIDEO_TASKS and finished_ids:
+            del video_tasks[finished_ids.pop(0)]
             removed += 1
     return removed
 
@@ -102,7 +112,7 @@ def _resolve_required_ppe(
 @router.post("/image")
 async def analyze_image_upload(
     file: UploadFile = File(...),
-    confidence_threshold: float = Form(default=0.5),
+    confidence_threshold: float = Form(default=0.5, ge=0.35, le=0.9),
     zone_id: int | None = Form(default=None),
     required_ppe: str | None = Form(default=None),
     db: Session = Depends(get_db),
@@ -132,7 +142,14 @@ async def analyze_image_upload(
     try:
         with Image.open(BytesIO(content)) as uploaded_image:
             image_format = uploaded_image.format
+            if uploaded_image.width * uploaded_image.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Image dimensions exceed the 25 megapixel processing limit.",
+                )
             uploaded_image.verify()
+    except HTTPException:
+        raise
     except (Image.DecompressionBombError, OSError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -155,19 +172,15 @@ async def analyze_image_upload(
             required_ppe=active_required,
             confidence_threshold=confidence_threshold,
         )
-        saved_filename = f"{uuid.uuid4().hex[:12]}{extension}"
-        saved_path = UPLOAD_IMAGE_DIR / saved_filename
-        with open(saved_path, "wb") as image_file:
-            image_file.write(content)
-        report["original_image_url"] = f"/static/uploads/images/{saved_filename}"
         return report
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    except Exception as e:
+    except Exception:
+        logger.exception("Image safety analysis failed.")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Safety analysis failed: {str(e)}",
-        )
+            detail="Safety analysis could not be completed. Check the backend logs for details.",
+        ) from None
 
 
 def _async_process_video_task(
@@ -197,18 +210,21 @@ def _async_process_video_task(
                 video_tasks[task_id]["progress"] = 100
                 video_tasks[task_id]["result"] = report
                 video_tasks[task_id]["updated_at"] = time.time()
-    except Exception as e:
+    except Exception:
+        logger.exception("Video analysis failed for task %s.", task_id)
         with _video_tasks_lock:
             if task_id in video_tasks:
                 video_tasks[task_id]["status"] = "failed"
-                video_tasks[task_id]["error"] = str(e)
+                video_tasks[task_id]["error"] = (
+                    "Video analysis could not be completed. Check the backend logs for details."
+                )
                 video_tasks[task_id]["updated_at"] = time.time()
 
 
 @router.post("/video")
 async def analyze_video_upload(
     file: UploadFile = File(...),
-    confidence_threshold: float = Form(default=0.5),
+    confidence_threshold: float = Form(default=0.5, ge=0.35, le=0.9),
     zone_id: int | None = Form(default=None),
     required_ppe: str | None = Form(default=None),
     db: Session = Depends(get_db),
@@ -246,23 +262,47 @@ async def analyze_video_upload(
         if saved_path.exists():
             saved_path.unlink(missing_ok=True)
         raise
-    except Exception as exc:
+    except Exception:
+        logger.exception("Uploaded video could not be saved for analysis.")
         if saved_path.exists():
             saved_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Failed saving uploaded video: {exc}") from exc
+        raise HTTPException(
+            status_code=500,
+            detail="The uploaded video could not be prepared for analysis.",
+        ) from None
 
     if total_bytes == 0:
         saved_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="The uploaded video file is empty.")
 
+    capture = cv2.VideoCapture(str(saved_path))
+    try:
+        readable = capture.isOpened() and capture.read()[0]
+    finally:
+        capture.release()
+    if not readable:
+        saved_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is not a readable video.",
+        )
+
     prune_video_tasks()
     now = time.time()
     with _video_tasks_lock:
+        pending_count = sum(
+            task.get("status") == "processing" for task in video_tasks.values()
+        )
+        if pending_count >= MAX_PENDING_VIDEO_TASKS:
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Video analysis is busy. Wait for a queued analysis to finish and try again.",
+            )
         video_tasks[task_id] = {
             "task_id": task_id,
             "organization_id": user.organization_id,
             "filename": file.filename,
-            "video_url": f"/static/uploads/videos/{saved_filename}",
             "status": "processing",
             "progress": 5,
             "result": None,
@@ -283,7 +323,6 @@ async def analyze_video_upload(
         "task_id": task_id,
         "status": "processing",
         "message": "Video queued for frame analysis.",
-        "video_url": f"/static/uploads/videos/{saved_filename}",
     }
 
 
@@ -297,4 +336,7 @@ def get_video_analysis_status(
         task = video_tasks.get(task_id)
         if not task or task.get("organization_id") != user.organization_id:
             raise HTTPException(status_code=404, detail="Analysis task not found.")
-        return dict(task)
+        return {
+            key: task[key]
+            for key in ("task_id", "status", "progress", "result", "error", "created_at", "updated_at")
+        }

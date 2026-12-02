@@ -607,15 +607,6 @@ class SafetyDetectionEngine:
         )
         annotated = self._draw_detections(rgb_image[:, :, ::-1], frame_result)
 
-        evidence_filename = f"analysis_{uuid.uuid4().hex[:10]}.jpg"
-        evidence_filepath = EVIDENCE_DIR / evidence_filename
-        if not cv2.imwrite(
-            str(evidence_filepath),
-            annotated,
-            [cv2.IMWRITE_JPEG_QUALITY, 88],
-        ):
-            raise OSError(f"Could not write annotated evidence image: {evidence_filepath}")
-
         success, buffer = cv2.imencode(
             ".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 85]
         )
@@ -728,7 +719,6 @@ class SafetyDetectionEngine:
             "recommended_actions": actions,
             "workers_detail": workers,
             "detections": detections,
-            "annotated_image_url": f"/static/uploads/evidence/{evidence_filename}",
             "annotated_image_base64": annotated_b64,
             "analyzed_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         }
@@ -864,11 +854,7 @@ class SafetyDetectionEngine:
             "overall_compliance_score": overall_compliance,
             "total_violations_recorded": len(timeline_violations),
             "unknown_helmet_status": unknown_samples,
-            "required_ppe": sorted(
-                set(SUPPORTED_PPE_CODES)
-                if required_ppe is None
-                else {c for c in required_ppe if c in SUPPORTED_AI_PPE_CODES}
-            ) if False else (
+            "required_ppe": (
                 sorted(SUPPORTED_PPE_CODES)
                 if required_ppe is None
                 else sorted(c for c in required_ppe if c in SUPPORTED_PPE_CODES)

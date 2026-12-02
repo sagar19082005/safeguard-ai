@@ -1,7 +1,8 @@
 """Pydantic schemas for Organization and User Settings."""
 
 from datetime import datetime
-from pydantic import BaseModel, Field
+from typing import Literal
+from pydantic import BaseModel, EmailStr, Field
 
 
 class OrgSettingsResponse(BaseModel):
@@ -34,9 +35,9 @@ class NotificationSettingsUpdate(BaseModel):
 
 class TeamMemberCreate(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
-    email: str = Field(min_length=5, max_length=254)
-    role: str = Field(default="safety_officer", description="admin | safety_officer | viewer")
-    password: str = Field(min_length=8)
+    email: EmailStr
+    role: Literal["admin", "safety_officer", "viewer"] = "safety_officer"
+    password: str = Field(min_length=8, max_length=128)
 
 
 class TeamMemberResponse(BaseModel):

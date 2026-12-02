@@ -14,20 +14,14 @@ import {
   MessageSquare,
   Radio,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, token } from "../lib/api";
 import { useRealtimeEvents } from "../lib/realtime";
 import PageHeader from "../components/PageHeader";
 import { SeverityBadge, StatusBadge } from "../components/Badge";
 import Modal from "../components/Modal";
 import EmptyState from "../components/EmptyState";
 
-const API_BASE = import.meta.env.VITE_API_URL || "";
-
-function evidenceSrc(path) {
-  if (!path) return null;
-  if (path.startsWith("http://") || path.startsWith("https://")) return path;
-  return `${API_BASE}${path}`;
-}
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 
 export default function Alerts() {
   const [alerts, setAlerts] = useState([]);
@@ -41,6 +35,7 @@ export default function Alerts() {
   const [resolutionNote, setResolutionNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [evidenceUrls, setEvidenceUrls] = useState({});
 
   const fetchAlerts = useCallback(() => {
     const params = new URLSearchParams();
@@ -65,6 +60,42 @@ export default function Alerts() {
       .then((z) => setZones(z || []))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    const objectUrls = [];
+
+    Promise.all(
+      alerts.map(async (alert) => {
+        const path = alert.evidence_path;
+        if (!path?.startsWith("/static/uploads/evidence/")) return null;
+        const filename = path.split("/").pop();
+        try {
+          const response = await fetch(
+            `${API_BASE}/api/violations/evidence/${encodeURIComponent(filename)}`,
+            { headers: { Authorization: `Bearer ${token.get()}` } }
+          );
+          if (!response.ok) return null;
+          const url = URL.createObjectURL(await response.blob());
+          if (disposed) {
+            URL.revokeObjectURL(url);
+            return null;
+          }
+          objectUrls.push(url);
+          return [alert.id, url];
+        } catch {
+          return null;
+        }
+      })
+    ).then((entries) => {
+      if (!disposed) setEvidenceUrls(Object.fromEntries(entries.filter(Boolean)));
+    });
+
+    return () => {
+      disposed = true;
+      objectUrls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [alerts]);
 
   useRealtimeEvents(["connected", "alert.created", "alert.updated"], (evt) => {
     if (evt.type === "connected") {
@@ -170,8 +201,8 @@ export default function Alerts() {
         <div className="space-y-4">
           {alerts.map((alert) => {
             const createdDate = new Date(alert.created_at);
-            const hasEvidence = alert.evidence_path?.startsWith("/static/");
-            const imgUrl = hasEvidence ? evidenceSrc(alert.evidence_path) : null;
+            const hasEvidence = alert.evidence_path?.startsWith("/static/uploads/evidence/");
+            const imgUrl = hasEvidence ? evidenceUrls[alert.id] : null;
 
             return (
               <div
@@ -303,9 +334,9 @@ export default function Alerts() {
         {evidenceAlert && (
           <div className="space-y-4">
             <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-line bg-black flex items-center justify-center">
-              {evidenceAlert.evidence_path?.startsWith("/static/") ? (
+              {evidenceAlert.evidence_path?.startsWith("/static/uploads/evidence/") ? (
                 <img
-                  src={evidenceSrc(evidenceAlert.evidence_path)}
+                  src={evidenceUrls[evidenceAlert.id]}
                   alt={`Evidence for missing ${evidenceAlert.ppe_name || "PPE"}`}
                   className="h-full w-full object-contain"
                 />

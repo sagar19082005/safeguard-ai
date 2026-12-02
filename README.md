@@ -2,18 +2,18 @@
 
 **Camera-Based PPE & Workplace Safety Monitoring Platform**
 
-SafeGuard AI is an automated visual monitoring and safety compliance platform for construction sites, manufacturing plants, and industrial warehouses. It detects missing Personal Protective Equipment (helmets, safety vests, gloves, boots, goggles, harnesses, and masks) using video streams, correlates violations with workers and locations, triggers alerts for safety officers, and generates auditable safety metrics.
+SafeGuard AI is a visual workplace-safety monitoring application. Its current ONNX pipeline detects people, safety vests, and helmet status (classified from detected head regions). It supports uploaded image/video analysis and camera streams, zone-specific PPE requirements, database-backed violations and alerts from live detections, and organization-scoped dashboards. Image/video analysis returns reports; it does not itself persist violations or create alerts. The model does not currently detect gloves, boots, goggles, masks, or harnesses, and the application does not identify or track named workers.
 
-This is **Phase 1: Production-Ready Foundation**, featuring complete multi-tenant authentication, organization onboarding, a 16-table relational safety schema, an interactive real-time dashboard, and cloud deployment configuration for Render and Docker.
+The project uses FastAPI, SQLAlchemy, PostgreSQL (SQLite for local development), React, and Vite. Render and Docker configuration are included; production deployment requires the persistent disk, database, and service settings described below.
 
 ---
 
 ## Architecture Overview
 
 ```
-[Camera Sources] ──> [Stream Ingestion] ──> [YOLO Person + PPE] ──> [Multi-Object Tracker]
-                                                                            │
-[Dashboard / Web UI] <── [WebSocket / REST] <── [PostgreSQL] <── [Rule Engine & Violations]
+[Camera / Upload] ──> [Stream Ingestion] ──> [RF-DETR ONNX + Helmet Classifier]
+                                                   │
+[React Dashboard] <── [REST / SSE] <── [PostgreSQL] <── [Zone Rules, Violations & Alerts]
 ```
 
 ### Module Separation & Clean Code Standards
@@ -34,10 +34,10 @@ aisafeguard/
 ├── start.sh                       # 1-Click launcher for Linux / macOS
 ├── README.md                      # Complete project documentation
 │
-├── backend/                       # Python / FastAPI Backend
+├── backend/                       # Python / FastAPI backend
 │   ├── .env.example               # Backend environment variables template
 │   ├── Dockerfile                 # Production container build for API
-│   ├── requirements.txt           # Explicit Python dependencies with pinned versions
+│   ├── requirements.txt           # Python runtime dependencies
 │   └── app/
 │       ├── __init__.py
 │       ├── config.py              # Robust Pydantic settings with Render URL fixers
@@ -45,15 +45,9 @@ aisafeguard/
 │       ├── main.py                # App factory, CORS, SPA static serving, lifespan
 │       ├── models.py              # 16 database tables with timestamps, FKs & indexes
 │       ├── security.py            # Password hashing, JWT token creation, RBAC checks
-│       ├── routers/
-│       │   ├── __init__.py
-│       │   ├── auth.py            # Organization setup, login, current user (/me)
-│       │   └── dashboard.py       # Aggregated safety stats & violation charts
-│       ├── schemas/
-│       │   ├── __init__.py
-│       │   └── auth.py            # Pydantic request & response schemas
-│       └── services/
-│           └── __init__.py
+│       ├── routers/               # Auth, cameras, streams, zones, alerts, analysis, reports
+│       ├── schemas/               # Pydantic request and response schemas
+│       └── services/              # Inference, stream management, and maintenance
 │
 └── frontend/                      # React / Vite Frontend
     ├── .env.example               # Frontend environment variables template
@@ -81,9 +75,7 @@ aisafeguard/
         │   ├── api.js             # Standardized fetch client with JWT injection
         │   └── nav.js             # Navigation structure & roadmap for later phases
         └── pages/
-            ├── Dashboard.jsx      # Live compliance metrics, 7-day trend, PPE breakdown
-            ├── Login.jsx          # Dual-mode screen: First-run setup & User sign-in
-            └── Planned.jsx        # Future phase placeholder view with roadmap info
+            └── ...                # Dashboard, monitoring, camera, zone, alert, and report screens
 ```
 
 ---
@@ -125,7 +117,7 @@ this project's local files were used or shared publicly, rotate them with their 
 
 Image and video analysis use the Apache-2.0 [RF-DETR PPE model and helmet classifier](https://huggingface.co/infra-intelligence/ppe-rfdetr-small), pinned to model revision `9e01a6f2b8d434df6ca9c664711eb0d07e18c076`. The detector identifies people, heads, and safety vests; a separate trained head classifier determines helmet worn/not worn. ONNX Runtime runs both models on CPU. The model files (about 210 MB total) download to the Hugging Face cache when the first analysis runs, so that first request needs internet access; later requests reuse the cache. To preload or relocate the cache, use `AISAFEGUARD_MODEL_CACHE`. For offline use, download both ONNX files from the pinned model revision and set `AISAFEGUARD_PPE_DETECTOR_ONNX` and `AISAFEGUARD_PPE_HELMET_ONNX` to their paths.
 
-The image API accepts JPEG, PNG, WEBP, BMP, GIF, and TIFF image content (up to 15 MB), independent of the uploaded filename extension. Every accepted upload is decoded and passed to a fresh inference; model sessions are loaded once and reused, but detection reports are not cached. The API returns people/helmet-status counts, per-person `on`, `off`, or `unknown` status, confidence values, and bounding boxes. Helmet status uses an uncertainty band: classifier probabilities from 0.4 through 0.6 are reported as `unknown`. Helmet boxes represent the detected head region used by the helmet classifier, not an exact helmet contour—the model does not directly localize helmet edges. No head detected means `unknown`, not assumed compliant or noncompliant. Video overlays show detections for the sampled frame nearest the playhead (one sample per second by default). Detection confidence is not a safety certification: the model card reports 85.7% recall for missing helmets on its first-use evaluation set, and small, distant, occluded, or unusual views can be missed. Human review remains necessary.
+The image API accepts JPEG, PNG, WEBP, BMP, GIF, and TIFF image content up to 15 MB and 25 megapixels, independent of the uploaded filename extension. Every accepted upload is decoded and passed to fresh inference; model sessions are loaded once and reused. The API returns helmet/vest status, confidence values, and bounding boxes. Helmet status uses an uncertainty band: classifier probabilities from 0.4 through 0.6 are reported as `unknown`. Helmet boxes represent the detected head region, not an exact helmet contour. No head detection means `unknown`, not assumed compliant or noncompliant. Video analysis samples frames (one per second by default, capped at about 180 frames). Detection confidence is not a safety certification; small, distant, occluded, or unusual views can be missed. Human review remains necessary.
 
 This detector's model card and weights specify Apache-2.0; see the linked model card for its attribution and evaluation details. It is not the previous Ultralytics YOLOv8 model. The detector no longer falls back to OpenCV HOG, Haar cascades, or color thresholds if model loading or inference fails; analysis reports a clear error instead.
 
@@ -256,7 +248,7 @@ AISafeguard is built specifically to deploy seamlessly on **Render** without pat
 4. Connect your repository. Render will automatically detect `render.yaml`.
 5. Render will provision:
    - **`aisafeguard-db`**: A managed PostgreSQL database.
-   - **`aisafeguard-api`**: A Python web service.
+   - **`aisafeguard-api`**: A Python web service with a persistent disk.
    - **`aisafeguard-web`**: A static site frontend.
 6. Click **Apply**. Once built, your site will be live.
 
@@ -271,7 +263,7 @@ If you prefer to configure services manually on Render:
 - Name: `aisafeguard-db`
 - Database: `safeguard`
 - User: `safeguard`
-- Plan: **Free**
+- Plan: Choose a non-expiring plan appropriate for production; confirm current prices and retention.
 - Click **Create Database**. Copy the **Internal Database URL**.
 
 #### 2. Create the Backend Web Service
@@ -287,16 +279,19 @@ If you prefer to configure services manually on Render:
   | **Build Command** | `pip install -r requirements.txt` |
   | **Start Command** | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
   | **Health Check Path** | `/api/health` |
+- Add a persistent disk mounted at `/var/data` (the Blueprint provisions 10 GB).
 - Add Environment Variables:
   | Key | Value / Instructions |
   |---|---|
   | `SECRET_KEY` | Generate a 64-character hex string (e.g. `python -c "import secrets; print(secrets.token_hex(32))"`) |
-  | `DATABASE_URL` | Paste your Render PostgreSQL **Internal Database URL** *(Note: SafeGuard automatically handles `postgres://` -> `postgresql+psycopg://` conversion)* |
-  | `CORS_ORIGINS` | `https://<your-frontend-subdomain>.onrender.com,http://localhost:5173` |
+  | `DATABASE_URL` | Paste your Render PostgreSQL **Internal Database URL** (`postgres://` is normalized for psycopg) |
+  | `CORS_ORIGINS` | The deployed frontend origin only, e.g. `https://aisafeguard-web.onrender.com` |
+  | `UPLOADS_DIR` | `/var/data/uploads` |
+  | `AISAFEGUARD_MODEL_CACHE` | `/var/data/models` |
   | `PYTHON_VERSION` | `3.12.0` |
   | `APP_ENV` | `production` |
-  | `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL` | Configure for production password recovery; keep credentials in Render environment settings |
-  | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Optional; configure in Render for LiveKit multi-camera streaming |
+  | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS` | Configure in Render to enable password reset email delivery |
+  | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Optional; only needed for LiveKit WebRTC camera publishing |
 - Click **Create Web Service**.
 
 #### 3. Create the Frontend Static Site
@@ -307,7 +302,7 @@ If you prefer to configure services manually on Render:
   |---|---|
   | **Name** | `aisafeguard-web` |
   | **Root Directory** | `frontend` |
-  | **Build Command** | `npm install && npm run build` |
+  | **Build Command** | `npm ci && npm run build` |
   | **Publish Directory** | `dist` |
 - Add Environment Variable:
   | Key | Value |
@@ -321,7 +316,7 @@ If you prefer to configure services manually on Render:
 
 ---
 
-## Key Deployment Fixes Applied in This Rebuild
+## Deployment Notes
 
 1. **Render PostgreSQL Protocol Fix**:
    Render provides connection strings starting with `postgres://`, which SQLAlchemy 2.0 rejects with `NoSuchModuleError`. In `backend/app/config.py`, an automated validator converts `postgres://` and `postgresql://` into `postgresql+psycopg://`.
@@ -333,14 +328,10 @@ If you prefer to configure services manually on Render:
    Rather than relying on the process's working directory, `config.py` searches relative to its module location, ensuring local `.env` and production environment variables work consistently.
 5. **SPA Routing Support**:
    When serving built frontend assets through FastAPI, single-page application routes (e.g. `/live`, `/alerts`, `/login`) are routed back to `index.html` instead of returning 404 errors.
-6. **Self-Contained Seed Data**:
-   On application startup, database tables are created automatically and the 8 core PPE types (Helmet, Vest, Gloves, Shoes, Goggles, Mask, Ear Protection, Harness) are seeded if not present.
+6. **Database initialization**:
+   Database tables are created on startup and the application's PPE types are seeded if absent. This is not a versioned migration system; take a database backup before schema upgrades.
 
-Uploaded images, videos, and evidence are written under `backend/static/uploads` by default.
-Render's filesystem is ephemeral, so configure a persistent disk mounted at `/var/data`
-and set `UPLOADS_DIR=/var/data/uploads` if these files must survive restarts or deployments.
-The Render free web service does not include that persistent storage; a disk-backed service
-or external object storage must be provisioned separately. Render PostgreSQL persists database records.
+The checked-in Blueprint uses a single-instance `1c-2g` backend, a 10 GB persistent disk at `/var/data`, and a non-expiring PostgreSQL plan. These are paid Render resources; review the Blueprint's current price estimate before applying it. The disk preserves uploaded videos, violation evidence, and the downloaded model cache across deploys. The app deliberately refuses to start in production without PostgreSQL and an explicit `UPLOADS_DIR`. Uploaded media is not exposed through a public static directory; violation evidence is served through an organization-authenticated API route. The database and disk must be backed up according to your retention needs.
 
 ---
 
@@ -349,8 +340,8 @@ or external object storage must be provisioned separately. Render PostgreSQL per
 | Method | Endpoint | Description | Auth Required |
 |---|---|---|---|
 | `GET` | `/api/health` | System and database connectivity check | No |
-| `GET` | `/api/auth/status` | Checks if first-run setup has been completed | No |
-| `POST` | `/api/auth/register` | First-run setup: creates organization & admin user | No (First run only) |
+| `GET` | `/api/auth/status` | Checks whether any user accounts exist | No |
+| `POST` | `/api/auth/register` | Creates a new organization and its initial admin user | No |
 | `POST` | `/api/auth/login` | Authenticates with email & password, returns JWT | No |
 | `GET` | `/api/auth/me` | Returns current user profile | Yes (Bearer Token) |
 | `GET` | `/api/dashboard/summary` | Returns aggregated metrics, trends, and charts | Yes (Bearer Token) |
@@ -359,34 +350,26 @@ Interactive Swagger documentation is available at **`/docs`** and ReDoc at **`/r
 
 ---
 
-## Database Models (16 Tables)
+## Database Models
 
-1. **`organizations`**: Multi-tenant organizations and data retention policy.
-2. **`users`**: User accounts with role-based access (`admin`, `safety_officer`, `viewer`).
-3. **`workers`**: Employee registry linked to employee codes, departments, and designations.
-4. **`locations`**: Industrial sites and physical workplace zones.
-5. **`cameras`**: Camera streams (mobile, webcam, IP RTSP, or recorded video).
-6. **`ppe_types`**: Protective equipment registry (helmet, vest, gloves, etc.).
-7. **`safety_rules`**: Location-specific safety mandates and severity levels.
-8. **`detection_events`**: Raw AI inference log of compliance checks with bounding boxes.
-9. **`violations`**: Confirmed safety infractions with evidence photo paths.
-10. **`alerts`**: Real-time notifications requiring acknowledgment and resolution.
-11. **`alert_assignments`**: Assigns specific safety officers to pending alerts.
-12. **`notifications`**: Dispatch history across in-app, browser, and email channels.
-13. **`notification_settings`**: User notification channel preferences and sound toggles.
-14. **`reports`**: Generated PDF/CSV safety audit reports.
-15. **`restricted_zones`**: Polygon boundary definitions for unauthorized area entry.
-16. **`audit_logs`**: Tamper-evident log of administrative actions and sign-ins.
+The SQLAlchemy schema defines organizations, users, password-reset tokens, locations, cameras, PPE types, safety rules, detection events, violations, alerts and assignments, notification settings/history, reports, restricted zones, and administrative audit logs. Camera and zone relationships are represented by `locations`, `cameras`, `safety_rules`, and `restricted_zones`; there is no worker identity registry.
 
 ---
 
-## Verification & Testing Checklist
+## Operational Limitations
 
-- [x] All 16 database models properly mapped with relationships and cascade constraints.
-- [x] Password hashing using `bcrypt` and token generation using `pyjwt`.
-- [x] SQLite fallback for local development with zero database setup required.
-- [x] PostgreSQL support ready for production deployment on Render.
-- [x] Frontend compiles cleanly with zero syntax or import errors.
-- [x] Responsive layout with dark mode toggle and mobile slide-out drawer.
-- [x] `start.bat` and `start.sh` for seamless multi-platform local execution.
-- [x] `render.yaml` Blueprint validated for automatic cloud provisioning.
+- The PPE model supports helmet/vest-related detection only; it is not a safety certification and requires human review.
+- Camera support depends on the source protocol, network reachability, and camera/device permissions. A saved camera is not considered online until recent frames are received.
+- LiveKit is optional. It requires separately provisioned LiveKit credentials; physical cameras, remote networks, and hardware-specific streams must be tested in the deployment environment.
+- Production media and model cache persistence require the configured Render disk. A SQLite file or ephemeral container filesystem is not a production database/storage substitute.
+- The app creates database tables on startup rather than applying versioned migrations. Back up the database before deploying schema changes.
+- Camera frame buffers, mobile pairing tokens, and in-progress video-analysis task state are process-local. The Blueprint is configured for one backend instance; horizontal scaling requires shared state/storage and coordinated workers.
+- Render's Blueprint includes paid backend, persistent-disk, and PostgreSQL resources. Check current Render pricing before applying it.
+
+## Backend Regression Tests
+
+From the `backend` directory with the project dependencies installed, run:
+
+```shell
+python -m unittest discover -s tests -v
+```

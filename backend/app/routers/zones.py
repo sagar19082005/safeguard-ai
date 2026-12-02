@@ -18,7 +18,6 @@ from ..schemas.zones import (
 from ..security import current_user, require_roles
 from ..services.ai_detector import SUPPORTED_PPE_CODES
 from ..services.event_bus import event_bus
-from ..services.live_inference import is_rtsp_worker_running
 from ..services.stream_manager import stream_manager
 
 router = APIRouter(prefix="/api/zones", tags=["Zones"])
@@ -34,13 +33,13 @@ def _build_zone_response(db: Session, loc: Location, ppe_types: list[PPEType]) -
     cam_summaries = []
     for cam in cams:
         health = stream_manager.get_stream_health(cam.id)
-        active = bool(health["active"] or is_rtsp_worker_running(cam.id))
+        active = health["active"]
         cam_summaries.append(
             ZoneCameraSummary(
                 id=cam.id,
                 name=cam.name,
                 kind=cam.kind,
-                status="online" if active else cam.status,
+                status="online" if active else "offline",
                 stream_active=active,
             )
         )

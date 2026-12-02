@@ -1,15 +1,20 @@
 """Multi-Camera Streaming Gateway — Webcams, Mobile QR Pairing, and RTSP Stream Validation."""
 
 import asyncio
+import binascii
 import base64
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import ipaddress
-import time
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
+import jwt
+from PIL import Image
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..db import get_db
+from ..config import settings
 from ..models import Camera, Location, User
 from ..security import current_user
 from ..services.event_bus import event_bus
@@ -22,6 +27,8 @@ import urllib.parse
 from .network import get_lan_ips, get_ngrok_public_url
 
 router = APIRouter(prefix="/api/streams", tags=["Streams"])
+STREAM_TOKEN_TTL_MINUTES = 10
+MAX_FRAME_PIXELS = 12_000_000
 
 
 class MobilePairRequest(BaseModel):
@@ -40,6 +47,46 @@ class ValidateRtspRequest(BaseModel):
 
 class MobileFramePayload(BaseModel):
     image_base64: str = Field(max_length=3_000_000, description="data:image/jpeg;base64,...")
+
+
+def _decode_frame(payload: MobileFramePayload) -> bytes:
+    encoded = payload.image_base64.split(",", 1)[-1]
+    try:
+        frame_bytes = base64.b64decode(encoded, validate=True)
+        with Image.open(BytesIO(frame_bytes)) as image:
+            if image.format != "JPEG":
+                raise ValueError("Camera frames must be JPEG images.")
+            if image.width * image.height > MAX_FRAME_PIXELS:
+                raise ValueError("Camera frame dimensions exceed the supported limit.")
+            image.verify()
+    except (binascii.Error, Image.DecompressionBombError, OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JPEG camera frame.") from exc
+    if not frame_bytes:
+        raise HTTPException(status_code=400, detail="Camera frame is empty.")
+    return frame_bytes
+
+
+def _validate_stream_token(camera_id: int, token: str, db: Session) -> None:
+    try:
+        claims = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
+        user_id = int(claims["sub"])
+        token_camera_id = int(claims["camera_id"])
+        organization_id = int(claims["organization_id"])
+        if claims.get("scope") != "camera_stream" or token_camera_id != camera_id:
+            raise ValueError("Invalid stream token scope.")
+    except (jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail="Invalid or expired camera stream token.") from exc
+
+    user = db.get(User, user_id)
+    camera = db.get(Camera, camera_id)
+    if (
+        not user
+        or not user.is_active
+        or user.organization_id != organization_id
+        or not camera
+        or camera.organization_id != organization_id
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or expired camera stream token.")
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -212,18 +259,11 @@ async def get_camera_connection_status(
         online_ids = await livekit_service.list_online_camera_ids(cam.organization_id)
         livekit_online = cam.id in online_ids
 
-    # If frames have stopped for more than 10 seconds and camera was marked online, update status to offline
-    # unless LiveKit still reports the publisher as connected.
-    if not health["active"] and not livekit_online and cam.status == "online":
-        if health["seconds_since_last_frame"] and health["seconds_since_last_frame"] > 10.0:
-            cam.status = "offline"
-            db.commit()
-            event_bus.publish(cam.organization_id, "camera.status", {"camera_id": cam.id, "status": "offline"})
-            event_bus.publish(cam.organization_id, "dashboard.updated", {"camera_id": cam.id})
-    elif (health["active"] or livekit_online) and cam.status != "online":
-        cam.status = "online"
+    actual_status = "online" if health["active"] or livekit_online else "offline"
+    if cam.status != actual_status:
+        cam.status = actual_status
         db.commit()
-        event_bus.publish(cam.organization_id, "camera.status", {"camera_id": cam.id, "status": "online"})
+        event_bus.publish(cam.organization_id, "camera.status", {"camera_id": cam.id, "status": actual_status})
         event_bus.publish(cam.organization_id, "dashboard.updated", {"camera_id": cam.id})
 
     return {
@@ -234,6 +274,37 @@ async def get_camera_connection_status(
         "livekit_online": livekit_online,
         "livekit_enabled": livekit_service.is_livekit_configured(),
     }
+
+
+@router.post("/{camera_id}/view-token")
+def issue_camera_stream_token(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Issue a short-lived, camera-scoped token for HTML video stream clients."""
+    camera = db.scalar(
+        select(Camera).where(
+            Camera.id == camera_id,
+            Camera.organization_id == user.organization_id,
+        )
+    )
+    if not camera:
+        raise HTTPException(status_code=404, detail="Camera not found.")
+
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=STREAM_TOKEN_TTL_MINUTES)
+    stream_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "organization_id": user.organization_id,
+            "camera_id": camera.id,
+            "scope": "camera_stream",
+            "exp": expires_at,
+        },
+        settings.secret_key,
+        algorithm="HS256",
+    )
+    return {"token": stream_token, "expires_in": STREAM_TOKEN_TTL_MINUTES * 60}
 
 
 @router.get("/mobile-info/{token}")
@@ -291,25 +362,26 @@ def ingest_mobile_frame(
     if not pair:
         raise HTTPException(status_code=401, detail="Pairing token expired.")
 
-    # Decode base64 frame
     try:
-        raw_b64 = payload.image_base64
-        if "," in raw_b64:
-            raw_b64 = raw_b64.split(",", 1)[1]
-        frame_bytes = base64.b64decode(raw_b64)
+        frame_bytes = _decode_frame(payload)
+        cam = db.get(Camera, pair["camera_id"])
+        if not cam:
+            stream_manager.invalidate_camera_tokens(pair["camera_id"])
+            raise HTTPException(status_code=404, detail="Assigned camera no longer exists.")
         note_frame(pair["camera_id"], frame_bytes)
 
-        # Mark camera online
-        cam = db.get(Camera, pair["camera_id"])
-        if cam and cam.status != "online":
+        # Mark camera online only after a valid frame has been received.
+        if cam.status != "online":
             cam.status = "online"
             db.commit()
             event_bus.publish(cam.organization_id, "camera.status", {"camera_id": cam.id, "status": "online"})
             event_bus.publish(cam.organization_id, "dashboard.updated", {"camera_id": cam.id})
 
         return {"ok": True}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Frame decode failed: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Camera frame could not be processed.") from exc
 
 
 @router.post("/{camera_id}/frame")
@@ -330,26 +402,27 @@ def ingest_authenticated_frame(
         raise HTTPException(status_code=404, detail="Camera not found")
 
     try:
-        raw_b64 = payload.image_base64
-        if "," in raw_b64:
-            raw_b64 = raw_b64.split(",", 1)[1]
-        note_frame(cam.id, base64.b64decode(raw_b64))
+        note_frame(cam.id, _decode_frame(payload))
         if cam.status != "online":
             cam.status = "online"
             db.commit()
             event_bus.publish(cam.organization_id, "camera.status", {"camera_id": cam.id, "status": "online"})
             event_bus.publish(cam.organization_id, "dashboard.updated", {"camera_id": cam.id})
         return {"ok": True, "camera_id": cam.id}
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Frame decode failed: {exc}") from exc
+        raise HTTPException(status_code=400, detail="Camera frame could not be processed.") from exc
 
 
 @router.get("/{camera_id}/live-frame")
 def get_latest_camera_frame(
     camera_id: int,
+    token: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     """Retrieve the latest live frame for a camera feed with cache-busting headers."""
+    _validate_stream_token(camera_id, token or "", db)
     frame_bytes = stream_manager.get_camera_frame(camera_id)
     if not frame_bytes:
         raise HTTPException(status_code=404, detail="No active stream frame received yet.")
@@ -360,6 +433,7 @@ def get_latest_camera_frame(
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Pragma": "no-cache",
             "Expires": "0",
+            "Referrer-Policy": "no-referrer",
         },
     )
 
@@ -368,8 +442,12 @@ def get_latest_camera_frame(
 async def mjpeg_stream_feed(
     camera_id: int,
     request: Request,
+    token: str | None = Query(default=None),
+    db: Session = Depends(get_db),
 ):
     """Non-blocking async MJPEG streaming endpoint for HTML5 <img> embedding."""
+    _validate_stream_token(camera_id, token or "", db)
+
     async def frame_generator():
         last_yielded = None
         idle_cycles = 0
@@ -397,6 +475,7 @@ async def mjpeg_stream_feed(
             "Expires": "0",
             "Connection": "close",
             "X-Accel-Buffering": "no",
+            "Referrer-Policy": "no-referrer",
         },
     )
 

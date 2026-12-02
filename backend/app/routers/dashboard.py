@@ -19,7 +19,6 @@ from ..models import (
 )
 from ..security import current_user
 from ..services.ai_detector import SUPPORTED_PPE_CODES
-from ..services.live_inference import is_rtsp_worker_running
 from ..services.stream_manager import stream_manager
 
 router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
@@ -52,8 +51,8 @@ def summary(
 
     for cam, zone_name in cam_rows:
         health = stream_manager.get_stream_health(cam.id)
-        stream_active = bool(health["active"] or is_rtsp_worker_running(cam.id))
-        is_online = stream_active or cam.status == "online"
+        stream_active = health["active"]
+        is_online = stream_active
         if is_online:
             cameras_online += 1
         if stream_active:
@@ -69,7 +68,7 @@ def summary(
             "kind": cam.kind,
             "zone_id": cam.location_id,
             "zone_name": zone_name,
-            "status": "online" if stream_active else cam.status,
+            "status": "online" if stream_active else "offline",
             "stream_active": stream_active,
             "people_count": snapshot.get("people_count", 0) if snapshot else 0,
             "compliance_pct": snapshot.get("compliance_pct") if snapshot else None,

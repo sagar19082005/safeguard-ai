@@ -139,10 +139,20 @@ def _rtsp_loop(camera_id: int, rtsp_url: str, stop_event: threading.Event) -> No
     try:
         while not stop_event.is_set():
             if cap is None or not cap.isOpened():
-                cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
-                cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 4000)
-                cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000)
-                if not cap.isOpened():
+                cap = cv2.VideoCapture()
+                opened = cap.open(
+                    rtsp_url,
+                    cv2.CAP_FFMPEG,
+                    [
+                        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                        4000,
+                        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                        4000,
+                    ],
+                )
+                if not opened or not cap.isOpened():
+                    cap.release()
+                    cap = None
                     consecutive_failures += 1
                     stream_manager.set_analysis(
                         camera_id,
@@ -189,10 +199,14 @@ def _rtsp_loop(camera_id: int, rtsp_url: str, stop_event: threading.Event) -> No
             if stop_event.wait(0.5):
                 break
     except Exception as exc:
-        logger.warning("RTSP worker error for camera %s: %s", camera_id, exc)
+        logger.warning(
+            "RTSP worker error for camera %s (%s).",
+            camera_id,
+            type(exc).__name__,
+        )
         stream_manager.set_analysis(
             camera_id,
-            _empty_snapshot("RTSP stream error.", error=str(exc)),
+            _empty_snapshot("RTSP stream error.", error="rtsp_worker_error"),
         )
         _set_camera_status_db(camera_id, "offline")
     finally:

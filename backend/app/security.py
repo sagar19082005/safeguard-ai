@@ -1,6 +1,7 @@
 """Authentication and authorization utilities."""
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 
 import bcrypt
 import jwt
@@ -17,12 +18,22 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
 def hash_password(password: str) -> str:
     """Hash a plaintext password with bcrypt."""
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    password_bytes = password.encode()
+    if len(password_bytes) > 72:
+        password_bytes = hashlib.sha256(password_bytes).hexdigest().encode()
+        return "bcrypt-sha256$" + bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode()
+    return bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode()
 
 
 def verify_password(password: str, hashed: str) -> bool:
     """Verify a plaintext password against its bcrypt hash."""
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+    if hashed.startswith("bcrypt-sha256$"):
+        password_bytes = hashlib.sha256(password.encode()).hexdigest().encode()
+        hashed = hashed.removeprefix("bcrypt-sha256$")
+    else:
+        # Older bcrypt releases silently truncated inputs at 72 bytes.
+        password_bytes = password.encode()[:72]
+    return bcrypt.checkpw(password_bytes, hashed.encode())
 
 
 def create_token(user: User) -> str:

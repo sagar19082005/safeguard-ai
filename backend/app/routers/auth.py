@@ -83,15 +83,14 @@ def register(body: RegisterInput, db: Session = Depends(get_db)):
             detail="An account with this email address already exists. Please sign in instead.",
         )
 
-    # 2. Organization Isolation: Every newly registered account gets their own distinct organization
-    is_first_user = (db.scalar(select(func.count(User.id))) or 0) == 0
+    # Each public registration creates a new organization, so its creator is the initial admin.
     org_name = body.organization.strip() if (body.organization and body.organization.strip()) else f"{clean_name}'s Organization"
     org = Organization(name=org_name)
     db.add(org)
     db.flush()
 
     # 3. Create User Account
-    user_role = "admin" if is_first_user else "safety_officer"
+    user_role = "admin"
     new_user = User(
         organization_id=org.id,
         email=clean_email,

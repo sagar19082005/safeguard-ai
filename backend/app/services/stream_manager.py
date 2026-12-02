@@ -1,11 +1,14 @@
 """Multi-Camera Stream Manager — Handles Webcams, Mobile Pairing Tokens, and RTSP Gateways."""
 
+import logging
 import secrets
 import threading
 import time
 from typing import Any
 
 import cv2
+
+logger = logging.getLogger(__name__)
 
 
 class StreamManager:
@@ -61,6 +64,7 @@ class StreamManager:
             for cid in stale_cams:
                 self._frame_cache.pop(cid, None)
                 self._last_frame_time.pop(cid, None)
+                self._frame_counts.pop(cid, None)
                 self._analysis.pop(cid, None)
                 removed += 1
         return removed
@@ -141,18 +145,28 @@ class StreamManager:
         """Validate RTSP or IP camera stream accessibility without freezing server threads."""
         cap = None
         try:
-            cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
-            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_seconds * 1000)
-            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, timeout_seconds * 1000)
-            if not cap.isOpened():
+            timeout_ms = max(1, int(timeout_seconds * 1000))
+            cap = cv2.VideoCapture()
+            opened = cap.open(
+                rtsp_url,
+                cv2.CAP_FFMPEG,
+                [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                    timeout_ms,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                    timeout_ms,
+                ],
+            )
+            if not opened or not cap.isOpened():
                 return {"ok": False, "message": "Unable to open RTSP/IP camera stream."}
             success, frame = cap.read()
             if success and frame is not None:
                 h, w = frame.shape[:2]
                 return {"ok": True, "resolution": f"{w}x{h}", "message": "Connection verified successfully"}
             return {"ok": False, "message": "Camera reached but stream frame could not be read."}
-        except Exception as e:
-            return {"ok": False, "message": f"Connection failed: {str(e)}"}
+        except Exception as exc:
+            logger.warning("RTSP/IP camera validation failed (%s).", type(exc).__name__)
+            return {"ok": False, "message": "Camera stream validation failed."}
         finally:
             if cap is not None:
                 cap.release()

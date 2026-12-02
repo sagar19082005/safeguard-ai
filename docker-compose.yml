@@ -28,8 +28,11 @@ services:
       SECRET_KEY: "${SECRET_KEY:?Set SECRET_KEY in the shell environment}"
       APP_ENV: development
       CORS_ORIGINS: http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173
+      UPLOADS_DIR: /srv/static/uploads
+      AISAFEGUARD_MODEL_CACHE: /srv/models
     volumes:
       - uploads:/srv/static/uploads
+      - model-cache:/srv/models
     depends_on:
       db:
         condition: service_healthy
@@ -49,3 +52,4 @@ services:
 volumes:
   pgdata:
   uploads:
+  model-cache:

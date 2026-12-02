@@ -1,10 +1,15 @@
 """OldPhone CCTV Router — Manage Android phones running OldPhoneCCTV.apk."""
 
+from ipaddress import ip_address
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from ..models import User
-from ..security import current_user
+from ..db import get_db
+from ..models import Camera, User
+from ..security import current_user, require_roles
 from ..services.oldphone_manager import PHONE_PORT, oldphone_manager
 
 router = APIRouter(prefix="/api/oldphone", tags=["OldPhone CCTV"])
@@ -26,15 +31,29 @@ class PhoneCommandRequest(BaseModel):
 
 
 @router.get("/devices")
-def list_oldphone_devices(user: User = Depends(current_user)):
+def list_oldphone_devices(
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
     """List discovered and connected OldPhone CCTV Android devices."""
-    return {"devices": oldphone_manager.list_devices()}
+    owned_camera_ids = set(
+        db.scalars(
+            select(Camera.id).where(Camera.organization_id == user.organization_id)
+        ).all()
+    )
+    devices = [
+        device
+        for device in oldphone_manager.list_devices()
+        if device.get("camera_id") in owned_camera_ids
+    ]
+    return {"devices": devices}
 
 
 @router.post("/connect")
 async def connect_oldphone_device(
     payload: ConnectPhoneRequest,
-    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin", "safety_officer")),
 ):
     """Manually connect to an Android phone running OldPhoneCCTV.apk by Wi-Fi IP."""
     host = payload.host.strip().removeprefix("http://").removeprefix("https://").split("/")[0]
@@ -51,6 +70,32 @@ async def connect_oldphone_device(
             host = ".".join(parts[:4])
             port = int(parts[4])
 
+    try:
+        address = ip_address(host)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Phone host must be a private IPv4 address.") from exc
+    if (
+        address.version != 4
+        or not address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+    ):
+        raise HTTPException(status_code=400, detail="Phone host must be a private IPv4 address.")
+    if not 1 <= port <= 65535:
+        raise HTTPException(status_code=400, detail="Phone port must be between 1 and 65535.")
+
+    if payload.camera_id is not None:
+        camera = db.scalar(
+            select(Camera).where(
+                Camera.id == payload.camera_id,
+                Camera.organization_id == user.organization_id,
+            )
+        )
+        if not camera:
+            raise HTTPException(status_code=404, detail="Camera not found.")
+
     return await oldphone_manager.connect_manual(
         host=host,
         port=port,
@@ -64,11 +109,16 @@ async def connect_oldphone_device(
 def send_oldphone_command(
     phone_id: str,
     payload: PhoneCommandRequest,
-    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("admin", "safety_officer")),
 ):
     """Send a control command (switch lens, toggle flashlight, rotate, record) to an OldPhone device."""
     dev = oldphone_manager.devices.get(phone_id)
     if not dev:
+        raise HTTPException(status_code=404, detail="OldPhone device not found.")
+    camera_id = dev.cfg.get("camera_id")
+    camera = db.get(Camera, camera_id) if camera_id else None
+    if not camera or camera.organization_id != user.organization_id:
         raise HTTPException(status_code=404, detail="OldPhone device not found.")
 
     if payload.cmd == "rotate" and payload.rotate is not None:
@@ -98,7 +148,13 @@ def send_oldphone_command(
 @router.get("/{phone_id}/clips")
 def list_oldphone_clips(
     phone_id: str,
+    db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
     """List recorded MP4 clips for an OldPhone device (when FFmpeg recording is active)."""
+    dev = oldphone_manager.devices.get(phone_id)
+    camera_id = dev.cfg.get("camera_id") if dev else None
+    camera = db.get(Camera, camera_id) if camera_id else None
+    if not camera or camera.organization_id != user.organization_id:
+        raise HTTPException(status_code=404, detail="OldPhone device not found.")
     return {"clips": oldphone_manager.get_clips(phone_id)}

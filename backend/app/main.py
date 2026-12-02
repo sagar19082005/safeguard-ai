@@ -132,11 +132,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Mount Uploaded Static Files ──────────────────────────────
+# ── Ensure private upload storage exists ─────────────────────
 _uploads_dir = settings.uploads_dir
 _uploads_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/static/uploads", StaticFiles(directory=str(_uploads_dir)), name="uploads")
-
 # ── Register Routers ─────────────────────────────────────────
 app.include_router(auth.router)
 app.include_router(dashboard.router)
