@@ -1,0 +1,52 @@
+# Environment configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node and frontend build output
+node_modules/
+dist/
+coverage/
+.vite/
+npm-debug.log*
+
+# Local databases and runtime data
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+backend/static/uploads/
+backend/oldphone_config.json
+backend/recordings/
+*.log
+*.tmp
+*.bak
+
+# Generated local TLS material
+backend/certs/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+frontend/Browser

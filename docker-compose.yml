@@ -1,0 +1,51 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: safeguard_db
+    environment:
+      POSTGRES_USER: safeguard
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the shell environment}"
+      POSTGRES_DB: safeguard
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U safeguard"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: safeguard_api
+    env_file:
+      - ./backend/.env.example
+    environment:
+      DATABASE_URL: "postgresql+psycopg://safeguard:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the shell environment}@db:5432/safeguard"
+      SECRET_KEY: "${SECRET_KEY:?Set SECRET_KEY in the shell environment}"
+      APP_ENV: development
+      CORS_ORIGINS: http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173
+    volumes:
+      - uploads:/srv/static/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: safeguard_web
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  uploads:
