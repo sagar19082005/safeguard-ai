@@ -19,37 +19,50 @@ import {
   WifiOff,
 } from "lucide-react";
 
-/* ── Determine backend base URL dynamically so it works over ngrok / LAN ── */
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+
+/* Use the configured backend in production; local development falls back to Vite's /api proxy. */
 function getApiBase() {
-  // If running through a tunnel (ngrok / cloudflare) the page origin IS the backend proxy
-  const { hostname, port, protocol, origin } = window.location;
-  if (
-    hostname.includes("ngrok") ||
-    hostname.includes("trycloudflare") ||
-    hostname.includes("loca.lt") ||
-    hostname === "localhost" ||
-    hostname === "127.0.0.1"
-  ) {
-    return origin;
-  }
-  // LAN: Vite dev server proxies /api → 8000, so origin works
-  return origin;
+  return API_BASE || window.location.origin;
 }
 
 async function apiFetch(path, opts = {}) {
   const base = getApiBase();
   const url = `${base}/api${path}`;
-  const headers = { ...opts.headers };
+  const headers = { Accept: "application/json", ...opts.headers };
   if (opts.body && typeof opts.body === "object") {
     headers["Content-Type"] = "application/json";
     opts = { ...opts, body: JSON.stringify(opts.body) };
   }
   const res = await fetch(url, { ...opts, headers });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(text || `HTTP ${res.status}`);
+  const contentType = (res.headers.get("content-type") || "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  if (contentType !== "application/json" && !contentType.endsWith("+json")) {
+    throw new Error(
+      `Pairing API returned HTTP ${res.status} with ${contentType || "no content type"} instead of JSON. Check VITE_API_URL and the /api/streams/mobile-info endpoint.`
+    );
   }
-  return res.json();
+
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`Pairing API returned invalid JSON (HTTP ${res.status}). Please try again.`);
+  }
+
+  if (!res.ok) {
+    const detail = data?.detail;
+    const message = typeof detail === "string"
+      ? detail
+      : Array.isArray(detail)
+        ? detail.map((item) => item.msg).join(". ")
+        : `Pairing API request failed (HTTP ${res.status}).`;
+    throw new Error(message);
+  }
+
+  return data;
 }
 
 export default function MobileCamera() {
@@ -95,7 +108,7 @@ export default function MobileCamera() {
       })
       .catch((err) => {
         if (!mountedRef.current) return;
-        setErrorMsg(`Pairing failed: ${err.message}. Generate a new QR code from the dashboard.`);
+        setErrorMsg(`Pairing failed: ${err.message} Generate a new QR code from the dashboard.`);
         setStatus("error");
       });
     return () => {
