@@ -4,7 +4,7 @@
 
 SafeGuard AI is a visual workplace-safety monitoring application. Its current ONNX pipeline detects people, safety vests, and helmet status (classified from detected head regions). It supports uploaded image/video analysis and camera streams, zone-specific PPE requirements, database-backed violations and alerts from live detections, and organization-scoped dashboards. Image/video analysis returns reports; it does not itself persist violations or create alerts. The model does not currently detect gloves, boots, goggles, masks, or harnesses, and the application does not identify or track named workers.
 
-The project uses FastAPI, SQLAlchemy, PostgreSQL (SQLite for local development), React, and Vite. Render and Docker configuration are included; production deployment requires the persistent disk, database, and service settings described below.
+The project uses FastAPI, SQLAlchemy, PostgreSQL (SQLite for local development), React, and Vite. Render and Docker configuration are included. The checked-in Render Blueprint uses free-tier resources for a short-lived demo; its filesystem is ephemeral and its free PostgreSQL database expires, so it is not a durable production deployment.
 
 ---
 
@@ -238,7 +238,7 @@ docker compose up --build
 
 ## Render Deployment Guide
 
-AISafeguard is built specifically to deploy seamlessly on **Render** without path errors, missing dependencies, or database protocol mismatches.
+The checked-in Blueprint provisions only Render free-tier resources. It is suitable for evaluation, not dependable or durable production use. Render documents important free-tier restrictions, including ephemeral web-service filesystems, service spin-down, and expiring free PostgreSQL databases.
 
 ### Method A: Deploy via Render Blueprint (Easiest)
 
@@ -247,23 +247,35 @@ AISafeguard is built specifically to deploy seamlessly on **Render** without pat
 3. Click **New +** -> **Blueprint**.
 4. Connect your repository. Render will automatically detect `render.yaml`.
 5. Render will provision:
-   - **`aisafeguard-db`**: A managed PostgreSQL database.
-   - **`aisafeguard-api`**: A Python web service with a persistent disk.
+   - **`aisafeguard-db`**: A free 1 GB PostgreSQL database that expires 30 days after creation.
+   - **`aisafeguard-api`**: A free Python web service with 512 MB RAM, no persistent disk, and an ephemeral filesystem.
    - **`aisafeguard-web`**: A static site frontend.
-6. Click **Apply**. Once built, your site will be live.
+6. Click **Apply**. After the build completes, the site can be evaluated subject to the limitations below.
+
+The Blueprint generates `SECRET_KEY` and wires `DATABASE_URL`, CORS, and the frontend API URL. Uploads and model cache use `/tmp/aisafeguard/`; this is deliberately temporary on the free service. SMTP and LiveKit are not configured because neither is required for basic application startup. Password-recovery email and LiveKit WebRTC publishing therefore remain unavailable unless separately configured.
+
+### Free-tier behavior and data loss
+
+- Render free web services have 0.1 CPU and 512 MB RAM, and spin down after 15 minutes without inbound traffic. Requests while spun down can incur a cold-start delay.
+- The backend filesystem is ephemeral. Uploaded videos, generated violation-evidence snapshots, and cached model files under `/tmp/aisafeguard/` are lost after a restart, redeploy, or spin-down. Database rows can remain while the database exists, but evidence links to deleted files will no longer work.
+- The ONNX model files total about 210 MB and must be downloaded again after the cache is lost. Model loading/inference may be slow or exceed the free service's memory; it has not been verified on Render's free instance.
+- Camera buffers, mobile pairing tokens, and in-progress video-analysis task state are process-local and are lost when the service stops. Camera monitoring cannot be promised as continuous or reliable on a service that spins down; physical cameras, remote networks, and actual inference also require deployment testing.
+- Free PostgreSQL has a 1 GB storage limit and expires 30 days after creation. Once expired it is inaccessible unless upgraded; Render provides a 14-day grace period to upgrade before deleting the database. It is not durable, indefinite free storage.
+- Render's free resources are subject to account usage limits and are documented as unsuitable for production. The Blueprint itself provisions no paid service, disk, SMTP provider, LiveKit service, or other paid add-on. Staying within free-tier usage may allow a $0 demo during the database's availability period, but a durable, production-ready deployment is not genuinely zero-cost with this configuration.
+- To retain uploads/evidence and database data, select persistent storage and a non-expiring database plan (or configure suitable external storage/database); those options can incur charges.
 
 ---
 
-### Method B: Manual Service Creation on Render
+### Method B: Manual Service Creation on Render (optional)
 
-If you prefer to configure services manually on Render:
+The settings below describe a disk-backed deployment and may incur charges. To manually reproduce the free Blueprint instead, choose free plans, omit the disk, and use `/tmp/aisafeguard/uploads` and `/tmp/aisafeguard/models`, accepting the data-loss limitations above.
 
 #### 1. Create the PostgreSQL Database
 - Click **New +** -> **PostgreSQL**.
 - Name: `aisafeguard-db`
 - Database: `safeguard`
 - User: `safeguard`
-- Plan: Choose a non-expiring plan appropriate for production; confirm current prices and retention.
+- Plan: Choose a non-expiring plan for durable use; this is not the free Blueprint configuration. Confirm current prices and retention.
 - Click **Create Database**. Copy the **Internal Database URL**.
 
 #### 2. Create the Backend Web Service
@@ -331,7 +343,7 @@ If you prefer to configure services manually on Render:
 6. **Database initialization**:
    Database tables are created on startup and the application's PPE types are seeded if absent. This is not a versioned migration system; take a database backup before schema upgrades.
 
-The checked-in Blueprint uses a single-instance `1c-2g` backend, a 10 GB persistent disk at `/var/data`, and a non-expiring PostgreSQL plan. These are paid Render resources; review the Blueprint's current price estimate before applying it. The disk preserves uploaded videos, violation evidence, and the downloaded model cache across deploys. The app deliberately refuses to start in production without PostgreSQL and an explicit `UPLOADS_DIR`. Uploaded media is not exposed through a public static directory; violation evidence is served through an organization-authenticated API route. The database and disk must be backed up according to your retention needs.
+The checked-in Blueprint has no persistent disk and points `UPLOADS_DIR` and `AISAFEGUARD_MODEL_CACHE` to temporary paths. The app requires PostgreSQL and an explicit `UPLOADS_DIR` in production; setting that path does not make it persistent. Uploaded media is not exposed through a public static directory; violation evidence is served through an organization-authenticated API route. On the free Blueprint, the database and evidence files have different lifetimes: the files disappear on service restart/spin-down/redeploy, while the database expires after 30 days.
 
 ---
 
@@ -361,10 +373,11 @@ The SQLAlchemy schema defines organizations, users, password-reset tokens, locat
 - The PPE model supports helmet/vest-related detection only; it is not a safety certification and requires human review.
 - Camera support depends on the source protocol, network reachability, and camera/device permissions. A saved camera is not considered online until recent frames are received.
 - LiveKit is optional. It requires separately provisioned LiveKit credentials; physical cameras, remote networks, and hardware-specific streams must be tested in the deployment environment.
-- Production media and model cache persistence require the configured Render disk. A SQLite file or ephemeral container filesystem is not a production database/storage substitute.
+- The free Blueprint's local media and model cache are ephemeral, not persistent storage. The free PostgreSQL database is limited to 1 GB and expires after 30 days; none of these free resources are durable production storage.
 - The app creates database tables on startup rather than applying versioned migrations. Back up the database before deploying schema changes.
 - Camera frame buffers, mobile pairing tokens, and in-progress video-analysis task state are process-local. The Blueprint is configured for one backend instance; horizontal scaling requires shared state/storage and coordinated workers.
-- Render's Blueprint includes paid backend, persistent-disk, and PostgreSQL resources. Check current Render pricing before applying it.
+- SMTP and LiveKit are optional and are not configured by the free Blueprint. Password-recovery email and LiveKit WebRTC publishing require separately configured services/credentials.
+- The free Blueprint is intended for evaluation only. Check Render's current free-tier quotas and limitations before deploying; choose paid or external persistent services if the application needs durable data or reliable availability.
 
 ## Backend Regression Tests
 

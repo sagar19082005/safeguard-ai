@@ -7,15 +7,11 @@ services:
     name: aisafeguard-api
     runtime: python
     region: oregon
-    plan: 1c-2g
+    plan: free
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
-    disk:
-      name: aisafeguard-data
-      mountPath: /var/data
-      sizeGB: 10
     envVars:
       - key: SECRET_KEY
         generateValue: true
@@ -25,22 +21,15 @@ services:
           property: connectionString
       - key: CORS_ORIGINS
         value: https://aisafeguard-web.onrender.com
+      # Free web-service storage is ephemeral; see README for persistence limits.
       - key: UPLOADS_DIR
-        value: /var/data/uploads
+        value: /tmp/aisafeguard/uploads
       - key: AISAFEGUARD_MODEL_CACHE
-        value: /var/data/models
+        value: /tmp/aisafeguard/models
       - key: PYTHON_VERSION
         value: "3.12.0"
       - key: APP_ENV
         value: production
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_USERNAME
-        sync: false
-      - key: SMTP_PASSWORD
-        sync: false
-      - key: SMTP_FROM_EMAIL
-        sync: false
 
   # ── Frontend Web Console (React / Vite Static Site) ─────────
   - type: web
@@ -64,6 +53,6 @@ services:
 
 databases:
   - name: aisafeguard-db
-    plan: 0.5c-1g
+    plan: free
     databaseName: aisafeguard
     user: safeguard
